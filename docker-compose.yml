@@ -13,8 +13,7 @@ services:
     ports:
       - "${PORT:-3007}:3007"
     volumes:
-      - qq-farm-data:/app/core/data
-      - qq-farm-logs:/app/core/data/logs
+      - "${DATA_DIR:-./data}:/app/core/data"
     environment:
       - TZ=${TZ:-Asia/Shanghai}
       - NODE_ENV=production
@@ -30,9 +29,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-volumes:
-  qq-farm-data:
-    name: qq-farm-data
-  qq-farm-logs:
-    name: qq-farm-logs

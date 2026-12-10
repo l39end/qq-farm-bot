@@ -10,7 +10,7 @@
 │ POST /api/update/check   写 update-check-request     │
 │ POST /api/update/apply   写 update-request.json      │
 └───────────────┬───────────────────────┘
-                │ 共享数据卷 qq-farm-data
+                │ 共享数据目录 ./data
 ┌───────────────┴───────────────────────┐
 │ 宿主机更新器                                    │
 │ update-check.sh  定时 fetch + 写状态 + Bark 通知  │
@@ -19,14 +19,15 @@
 └───────────────────────────────────────┘
 ```
 
-- 状态文件与请求文件都放在容器数据卷里（默认 `/var/lib/docker/volumes/qq-farm-data/_data/`），面板与宿主机通过文件协作。
+- 状态文件与请求文件都放在宿主机数据目录里（本仓库默认 compose 使用 `./data/`，可用 `DATA_DIR` 覆盖）。面板与宿主机通过文件协作。
+- 使用更新器时，把 `DATA` 指向数据目录的绝对路径（例如 `/opt/qq-farm-bot/data`），并同步修改 `qq-farm-bot-update-agent.path` 里的两个 `PathExists=`。旧版命名卷部署仍可使用 `/var/lib/docker/volumes/qq-farm-data/_data`。
 - 检测结果写入 `update-status.json`（当前版本 / 最新版本 / 落后提交数 / 提交摘要 / 检查时间）。
 - 面板「检查更新」写 `update-check-request`，「立即更新」写 `update-request.json`；`qq-farm-bot-update-agent.path` 约 1 秒内触发 `update-agent.sh`，`.timer` 每分钟兜底。
 
 ## 前置条件
 
 - 部署目录是 **git checkout** 并跟踪上游（`git clone https://github.com/liyangpengs/qq-farm-bot.git` 或手动 clone 到 `/opt/qq-farm-bot`）。
-- 容器名 `qq-farm-bot`、数据卷 `qq-farm-data`（默认 compose 配置即如此）。
+- 容器名 `qq-farm-bot`、数据目录 `./data`（默认 compose 配置即如此）。
 - 宿主机有 `python3`、`git`、`docker compose`，并以 root 运行 systemd 单元。
 
 ## 安装
@@ -42,7 +43,7 @@ install -m 755 tools/updater/update-status.py tools/updater/notify.py /opt/qq-fa
 
 # 2. 先手动跑一次检查，确认权限与路径正确
 /opt/qq-farm-bot-ops/update-check.sh
-cat /var/lib/docker/volumes/qq-farm-data/_data/update-status.json
+cat /opt/qq-farm-bot/data/update-status.json
 
 # 3. 安装 systemd 单元
 install -m 644 tools/updater/systemd/*.service \
@@ -64,7 +65,7 @@ systemctl enable --now qq-farm-bot-update.timer \
 | --- | --- | --- |
 | `REPO` | `/opt/qq-farm-bot` | 部署目录（git checkout） |
 | `OPS` | `/opt/qq-farm-bot-ops` | 更新器脚本目录 |
-| `DATA` | `/var/lib/docker/volumes/qq-farm-data/_data` | 容器数据卷在宿主机上的路径 |
+| `DATA` | `/var/lib/docker/volumes/qq-farm-data/_data` | 数据目录在宿主机上的绝对路径；默认 compose 的 bind mount 部署请设为 `<部署目录>/data` |
 | `UPSTREAM_BRANCH` | `main` | 跟踪的上游分支 |
 | `AUTO_APPLY` | `0` | 设为 `1` 时，`update-check.sh` 检测到新提交会自动执行 `update-apply.sh` |
 | `EXPECTED_BRANCH` | 空 | 设置后要求部署目录处于该分支，否则拒绝更新 |

@@ -195,7 +195,7 @@ PORT=3008
 TZ=Asia/Shanghai
 ```
 
-Docker 数据保存在 `qq-farm-data` 和 `qq-farm-logs` 命名卷中。执行 `docker compose down` 不会删除这些卷；不要使用 `docker compose down -v`，除非确认要删除运行数据。
+Docker 数据通过宿主机目录 `./data/` 持久化（相对 compose 文件所在目录；可在 `.env` 中用 `DATA_DIR` 覆盖，例如 `DATA_DIR=../data`）。`docker compose down` 不会删除这个目录；不要手工删除 `data/`，也不要执行 `docker compose down -v` 来清数据。
 
 Compose 使用根目录作为构建上下文，Dockerfile 位于 `core/Dockerfile`。镜像构建阶段固定使用 Node `20.19.6` 和 pnpm `10.30.2`，通过 BuildKit 缓存 pnpm store，并在相互独立的阶段构建 Web、Core 和生产依赖；仅修改一侧源码时可直接复用另一侧缓存。运行阶段只保留生产依赖、编译产物、协议定义、游戏配置和 TSDK WASM。容器内部固定监听 `3007`，根目录 `.env` 中的 `PORT` 只用于宿主机端口映射。
 
@@ -303,9 +303,9 @@ QQ 扫码登录依赖外部 [qq-miniapp-auth](https://github.com/liyangpengs/qq-
 | --- | --- |
 | 源码运行 | `core/data/` |
 | 二进制运行 | 可执行文件同级的 `data/` |
-| Docker | `/app/core/data`，映射到 `qq-farm-data` 命名卷 |
+| Docker | `/app/core/data`，映射到宿主机 `./data/`（`DATA_DIR` 可覆盖） |
 
-管理员凭据、游戏账号、配置、活动状态和日志都属于运行数据。升级、迁移或重新部署前，建议先停止服务并备份整个数据目录或 Docker 命名卷，而不是只复制单个 JSON 文件。
+管理员凭据、游戏账号、配置、活动状态和日志都属于运行数据。升级、迁移或重新部署前，建议先停止服务并备份整个数据目录（Docker 部署即宿主机的 `./data/`），而不是只复制单个 JSON 文件。
 
 游戏账号属于当前实例，不带用户归属字段，也没有数量上限。下线提醒同样是实例级配置，对当前实例内的所有游戏账号生效。
 
