@@ -15,6 +15,10 @@ const {
     isCustomDelayActive,
     isReloginBudgetExhausted,
 } = require('../services/wx-login/reconnect-config');
+const {
+    normalizeWxCodeRotate,
+    resolveRotateDelayMs,
+} = require('../services/wx-login/code-rotate-config');
 
 const KEEPALIVE_AHEAD_MIN_MS = 35 * 60_000;
 const KEEPALIVE_AHEAD_MAX_MS = 45 * 60_000;
@@ -22,12 +26,16 @@ const KEEPALIVE_MIGRATION_MIN_MS = 2_000;
 const KEEPALIVE_MIGRATION_MAX_MS = 8_000;
 const KEEPALIVE_RETRY_BASE_MS = 5 * 60_000;
 const KEEPALIVE_RETRY_MAX_MS = 20 * 60_000;
+const ROTATE_RETRY_MIN_MS = 5 * 60_000;
+const ROTATE_RETRY_MAX_MS = 10 * 60_000;
 const CREDENTIAL_NEAR_EXPIRY_MS = KEEPALIVE_AHEAD_MAX_MS;
 
 interface RecoveryDeps {
     store: any;
     credentialStore: any;
     startWorker: (account: any) => boolean;
+    /** 定时换码成功后用新 Code 重启 Worker；不提供时该能力自动跳过。 */
+    restartWorker?: (account: any) => void;
     isAccountRunning?: (accountId: string) => boolean;
     issueCode: (loginBuffer: string, appId: string) => Promise<string>;
     refreshLoginBuffer: (credential: any, options?: any) => Promise<any>;
@@ -44,13 +52,14 @@ interface CodeRefreshResult {
     started: boolean;
 }
 
-type CodeRefreshMode = 'relogin' | 'startup';
+type CodeRefreshMode = 'relogin' | 'startup' | 'rotate';
 
 function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     const {
         store,
         credentialStore,
         startWorker,
+        restartWorker,
         isAccountRunning,
         issueCode,
         refreshLoginBuffer,
@@ -147,6 +156,80 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
 
     function keepaliveTaskName(accountId: string): string {
         return `wx_keepalive_${keyOf(accountId)}`;
+    }
+
+    function rotateTaskName(accountId: string): string {
+        return `wx_rotate_${keyOf(accountId)}`;
+    }
+
+    function getRotateConfig(): any {
+        let raw: any = {};
+        try {
+            raw = typeof store.getLoginSettings === 'function' ? store.getLoginSettings() : {};
+        } catch {}
+        return normalizeWxCodeRotate(raw?.wxCodeRotate);
+    }
+
+    /**
+     * 定时换码与自动连回相互独立：只要求账号正在运行且凭据可用。
+     * 每轮结束后重新随机下一次间隔，而不是固定周期。
+     */
+    function armRotation(accountId: string, mode: 'normal' | 'retry' = 'normal'): boolean {
+        const key = keyOf(accountId);
+        const taskName = rotateTaskName(key);
+        scheduler.clear(taskName);
+        const cfg = getRotateConfig();
+        if (!cfg.enabled || typeof restartWorker !== 'function' || isBlocked(key)) return false;
+        const account = findAccount(key);
+        if (!account || !isWxPlatform(account.platform)) return false;
+        let record: any;
+        try { record = credentialStore.get(key); } catch { return false; }
+        if (!record || !record.loginBuffer) return false;
+        const expectedGeneration = generation(key);
+        const delayMs = mode === 'retry'
+            ? randomBetween(ROTATE_RETRY_MIN_MS, ROTATE_RETRY_MAX_MS)
+            : resolveRotateDelayMs(cfg, random);
+        scheduler.setTimeoutTask(taskName, delayMs, async () => {
+            if (!isCurrent(key, expectedGeneration)) return;
+            // 离线账号交给自动连回处理；这里只按正常区间等待，不进入 5–10 分钟失败重试。
+            if (typeof isAccountRunning === 'function' && !isAccountRunning(key)) {
+                armRotation(key, 'normal');
+                return;
+            }
+            let rotated = false;
+            try {
+                rotated = await rotateCode(key);
+            } catch {
+                rotated = false;
+            }
+            if (!isCurrent(key, expectedGeneration)) return;
+            armRotation(key, rotated ? 'normal' : 'retry');
+        });
+        return true;
+    }
+
+    function rotateCode(accountId: string): Promise<boolean> {
+        const key = keyOf(accountId);
+        if (!getRotateConfig().enabled || typeof restartWorker !== 'function') return Promise.resolve(false);
+        if (isBlocked(key)) return Promise.resolve(false);
+        if (typeof isAccountRunning === 'function' && !isAccountRunning(key)) return Promise.resolve(false);
+        // 与自动连回/启动换码共用 singleflight 时，等待另一个请求没有意义：让本轮跳过，下轮再来。
+        if (codeRefreshInFlight.has(key)) return Promise.resolve(false);
+        return withCodeRefresh(key, 'timer_rotate', 'rotate').then((result: CodeRefreshResult) => result.ok && result.started);
+    }
+
+    function rescheduleRotations(): number {
+        for (const id of allTrackedIds()) scheduler.clear(rotateTaskName(id));
+        if (!getRotateConfig().enabled) return 0;
+        let ids: string[] = [];
+        try { ids = credentialStore.listAccountIds(); } catch { return 0; }
+        let count = 0;
+        for (const id of ids) {
+            const account = findAccount(id);
+            if (!account || !isWxPlatform(account.platform) || isBlocked(id)) continue;
+            if (armRotation(id)) count += 1;
+        }
+        return count;
     }
 
     function isBlocked(accountId: string): boolean {
@@ -310,9 +393,16 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         const cfg = getConfig();
         const epoch = reloginEpoch;
         if (mode === 'relogin' && !cfg.enabled) return failed;
+        if (mode === 'rotate' && !getRotateConfig().enabled) return failed;
         const account = findAccount(key);
         if (!account || !isWxPlatform(account.platform)) return failed;
-        if (typeof isAccountRunning === 'function' && isAccountRunning(key)) return failed;
+        const running = typeof isAccountRunning === 'function' ? isAccountRunning(key) : false;
+        if (mode === 'rotate') {
+            // 定时换码只针对在线账号；离线恢复交给自动连回，避免两套流程同时签发 Code。
+            if (!running || typeof restartWorker !== 'function') return failed;
+        } else if (running) {
+            return failed;
+        }
         let record: any;
         try { record = credentialStore.get(key); } catch { return failed; }
         if (!record || !record.loginBuffer || isBlocked(key)) return failed;
@@ -353,7 +443,10 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             if (!code) throw new Error('微信未返回新的 Code');
             // 一次性 Code 绝不重放；拿到与旧值相同的 Code 不能启动 Worker。
             if (code === String(account.code || '')) throw new Error('微信返回的 Code 与一次性旧 Code 相同');
-            store.addOrUpdateAccount({ id: key, code, autoStart: true });
+            // 定时换码是后台轮换，不能顺手把用户手动停止的账号重新标记为自动启动。
+            store.addOrUpdateAccount(mode === 'rotate'
+                ? { id: key, code }
+                : { id: key, code, autoStart: true });
             const persisted = findAccount(key);
             if (!persisted || String(persisted.code || '') !== code) throw new Error('账号 Code 保存失败');
             credentialStore.update(key, { lastSuccessAt: now() });
@@ -368,6 +461,19 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
                 clearRelogin(key);
                 safeAccountLog('auto_relogin', `自动换取新 Code 并重新连接成功: ${account.name}`, key, account.name, { reason });
                 safeLog('系统', `账号 ${account.name} 已自动连回`, { accountId: key, accountName: account.name, reason });
+                return { ok: true, account: persisted, started: true };
+            }
+            if (mode === 'rotate') {
+                if (!stillCurrent()) return failed;
+                // 换码期间账号被手动停止、删除或关闭定时换码：丢弃本次重启，新 Code 留给下次启动。
+                if (!getRotateConfig().enabled) return failed;
+                if (typeof isAccountRunning === 'function' && !isAccountRunning(key)) return failed;
+                clearRelogin(key);
+                restartWorker!(persisted);
+                safeAccountLog('auto_code_rotate', `定时换码完成，正在重新连接: ${account.name}`, key, account.name, { reason });
+                safeLog('系统', `账号 ${account.name} 定时换码完成，已开始重连`, {
+                    accountId: key, accountName: account.name, reason,
+                });
                 return { ok: true, account: persisted, started: true };
             }
             safeAccountLog('startup_code_refresh', `启动前已自动换取新 Code: ${account.name}`, key, account.name);
@@ -391,6 +497,21 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
                 if (recovery && isReloginBudgetExhausted(cfg, recovery)) {
                     safeAccountLog('auto_relogin_blocked', '自动连回已达每日上限或连续失败熔断，请检查网络或重新扫码', key, account.name, {
                         reason, attempts: recovery.attempts, failures: recovery.failures, dailyLimit: cfg.dailyLimit,
+                    });
+                }
+                return failed;
+            }
+            if (mode === 'rotate') {
+                if (isDefinitiveWxCredentialError(error?.message || error)) {
+                    blockCredential(key, account.name);
+                    safeAccountLog('auto_code_rotate_blocked', '微信授权已明确失效，已停止定时换码，请重新扫码登录', key, account.name, { reason });
+                } else {
+                    // 失败发生在停止 Worker 之前：旧连接仍在运行，下一轮继续尝试即可。
+                    safeAccountLog('auto_code_rotate_failed', `定时换码失败: ${message}`, key, account.name, { reason });
+                    safeLog('错误', `账号 ${account.name} 定时换码失败: ${message}`, {
+                        accountId: key,
+                        accountName: account.name,
+                        reason,
                     });
                 }
                 return failed;
@@ -505,6 +626,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         recoveryState.delete(key);
         try { credentialStore.clearBlocked(key); } catch {}
         armKeepalive(key, 'normal');
+        armRotation(key);
         const account = findAccount(key);
         safeAccountLog('wx_credential_bound', '已保存微信自动连回凭据', key, account?.name || '');
         return getStatus(key);
@@ -515,12 +637,14 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         bumpGeneration(key);
         clearRelogin(key);
         armKeepalive(key, 'normal');
+        armRotation(key);
     }
 
     function onManualStop(accountId: string): void {
         const key = keyOf(accountId);
         bumpGeneration(key);
         clearRelogin(key);
+        scheduler.clear(rotateTaskName(key));
         // 手动停止只取消自动连回排程；长凭据仍需续期，否则长期停用后只能重新扫码。
         armKeepalive(key, 'normal');
     }
@@ -530,6 +654,7 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         bumpGeneration(key);
         clearRelogin(key);
         scheduler.clear(keepaliveTaskName(key));
+        scheduler.clear(rotateTaskName(key));
         keepaliveFailures.delete(key);
         recoveryState.delete(key);
         try { credentialStore.delete(key); } catch {}
@@ -557,6 +682,8 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     }
 
     function rescheduleAll(): number {
+        // 定时换码与自动连回开关互相独立，先按自己的开关重排。
+        rescheduleRotations();
         if (!getConfig().enabled) {
             cancelReloginTasks();
             return 0;
@@ -579,11 +706,15 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         let credentialStatus: any = { bound: false, blocked: false, credentialReady: false, expiresAt: 0, lastSuccessAt: 0 };
         try { credentialStatus = credentialStore.describe(key); } catch {}
         let nextRunAt = 0;
+        let nextRotateAt = 0;
         try {
             const snapshot = typeof scheduler.getSnapshot === 'function' ? scheduler.getSnapshot() : null;
             const task = snapshot?.tasks?.find((item: any) => item.name === reloginTaskName(key));
             nextRunAt = Number(task?.nextRunAt) || 0;
+            const rotateTask = snapshot?.tasks?.find((item: any) => item.name === rotateTaskName(key));
+            nextRotateAt = Number(rotateTask?.nextRunAt) || 0;
         } catch {}
+        const rotateCfg = getRotateConfig();
         return {
             enabled: cfg.enabled,
             ...credentialStatus,
@@ -594,12 +725,19 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
             delayMinutes: cfg.delayMinutes,
             dailyLimit: cfg.dailyLimit,
             validUntil: cfg.validUntil,
+            rotateEnabled: rotateCfg.enabled,
+            rotateMinIntervalMinutes: rotateCfg.minIntervalMinutes,
+            rotateMaxIntervalMinutes: rotateCfg.maxIntervalMinutes,
+            nextRotateAt,
         };
     }
 
     function shutdown(): void {
         cancelReloginTasks();
-        for (const id of allTrackedIds()) scheduler.clear(keepaliveTaskName(id));
+        for (const id of allTrackedIds()) {
+            scheduler.clear(keepaliveTaskName(id));
+            scheduler.clear(rotateTaskName(id));
+        }
     }
 
     return {
@@ -607,6 +745,8 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         scheduleKickoutRelogin,
         refreshAccountCode,
         refreshCodeForStartup,
+        rotateCode,
+        rescheduleRotations,
         bindCredential,
         onManualStart,
         onManualStop,

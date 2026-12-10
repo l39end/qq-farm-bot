@@ -9,6 +9,12 @@ export interface WxKickoutReloginConfig {
   validUntil: string
 }
 
+export interface WxCodeRotateConfig {
+  enabled: boolean
+  minIntervalMinutes: number
+  maxIntervalMinutes: number
+}
+
 export interface WxKickoutReloginStatus {
   enabled: boolean
   bound: boolean
@@ -23,6 +29,10 @@ export interface WxKickoutReloginStatus {
   delayMinutes?: number
   dailyLimit?: number
   validUntil?: string
+  rotateEnabled?: boolean
+  rotateMinIntervalMinutes?: number
+  rotateMaxIntervalMinutes?: number
+  nextRotateAt?: number
 }
 
 const DEFAULT_CONFIG: WxKickoutReloginConfig = {
@@ -30,6 +40,12 @@ const DEFAULT_CONFIG: WxKickoutReloginConfig = {
   delayMinutes: 0,
   dailyLimit: 5,
   validUntil: '',
+}
+
+const DEFAULT_ROTATE: WxCodeRotateConfig = {
+  enabled: false,
+  minIntervalMinutes: 55,
+  maxIntervalMinutes: 65,
 }
 
 const DEFAULT_STATUS: WxKickoutReloginStatus = {
@@ -69,11 +85,24 @@ function normalizeConfig(raw: any): WxKickoutReloginConfig {
   }
 }
 
+function normalizeRotate(raw: any): WxCodeRotateConfig {
+  const source = raw && typeof raw === 'object' ? raw : {}
+  const minIntervalMinutes = clampInt(source.minIntervalMinutes, 5, 1440, DEFAULT_ROTATE.minIntervalMinutes)
+  const maxIntervalMinutes = clampInt(source.maxIntervalMinutes, 5, 1440, DEFAULT_ROTATE.maxIntervalMinutes)
+  return {
+    enabled: typeof source.enabled === 'boolean' ? source.enabled : DEFAULT_ROTATE.enabled,
+    minIntervalMinutes: Math.min(minIntervalMinutes, maxIntervalMinutes),
+    maxIntervalMinutes: Math.max(minIntervalMinutes, maxIntervalMinutes),
+  }
+}
+
 export function useWxKickoutRelogin(options: Options) {
   const config = ref<WxKickoutReloginConfig>({ ...DEFAULT_CONFIG })
+  const rotateConfig = ref<WxCodeRotateConfig>({ ...DEFAULT_ROTATE })
   const status = ref<WxKickoutReloginStatus | null>(null)
   const statusError = ref('')
   const saving = ref(false)
+  const rotateSaving = ref(false)
   let statusRequest: Promise<void> | null = null
   let statusSeq = 0
   let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -111,8 +140,10 @@ export function useWxKickoutRelogin(options: Options) {
   async function load() {
     try {
       const { data } = await api.get('/api/settings/login-config')
-      if (data?.ok)
+      if (data?.ok) {
         config.value = normalizeConfig(data.data?.wxKickoutRelogin)
+        rotateConfig.value = normalizeRotate(data.data?.wxCodeRotate)
+      }
       await loadStatus()
     }
     catch (error: any) {
@@ -137,6 +168,26 @@ export function useWxKickoutRelogin(options: Options) {
     }
     finally {
       saving.value = false
+    }
+  }
+
+  async function saveRotate() {
+    if (rotateSaving.value)
+      return
+    rotateSaving.value = true
+    try {
+      const { data } = await api.post('/api/settings/login-config', { wxCodeRotate: rotateConfig.value })
+      if (!data?.ok)
+        throw new Error(data?.error || '保存失败')
+      rotateConfig.value = normalizeRotate(data.data?.wxCodeRotate)
+      await loadStatus(true)
+      options.showAlert('微信定时换码设置已保存')
+    }
+    catch (error: any) {
+      options.showAlert(error?.response?.data?.error || error?.message || '保存微信定时换码设置失败', 'danger')
+    }
+    finally {
+      rotateSaving.value = false
     }
   }
 
@@ -166,11 +217,14 @@ export function useWxKickoutRelogin(options: Options) {
 
   return {
     wxKickoutReloginConfig: config,
+    wxCodeRotateConfig: rotateConfig,
     wxKickoutReloginStatus: status,
     wxKickoutReloginError: statusError,
     wxKickoutReloginSaving: saving,
+    wxCodeRotateSaving: rotateSaving,
     loadWxKickoutRelogin: load,
     loadWxKickoutReloginStatus: loadStatus,
     saveWxKickoutRelogin: save,
+    saveWxCodeRotate: saveRotate,
   }
 }

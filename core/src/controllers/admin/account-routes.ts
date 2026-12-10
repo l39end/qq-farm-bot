@@ -14,6 +14,7 @@ const { updateRuntimeConfig, getRuntimeConfig, getDefaultSystemConfig, getDevice
 const { formatSystemDateTime24 } = require('../../utils/utils');
 const { bindWxCredentialFromCode, peekWxCredentialOpenid } = require('../../services/wx-login/credential-binding');
 const { DEFAULT_WX_KICKOUT_RELOGIN } = require('../../services/wx-login/reconnect-config');
+const { DEFAULT_WX_CODE_ROTATE } = require('../../services/wx-login/code-rotate-config');
 const { readLedger } = require('../../services/currency-ledger');
 const { readFarmLedger, readRanchLedger } = require('../../services/operation-ledger');
 
@@ -533,6 +534,7 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
         napCatEndpoint: '',
         napCatSignature: '',
         wxKickoutRelogin: DEFAULT_WX_KICKOUT_RELOGIN,
+        wxCodeRotate: DEFAULT_WX_CODE_ROTATE,
     };
 
     app.get('/api/settings/login-config', (_req: Request, res: Response) => {
@@ -550,13 +552,13 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
         try {
             const body = (req.body && typeof req.body === 'object') ? req.body : {};
             const patch: Record<string, any> = {};
-            for (const key of ['wechatQrLogin', 'qqQrLogin', 'napCatEndpoint', 'napCatSignature', 'wxKickoutRelogin']) {
+            for (const key of ['wechatQrLogin', 'qqQrLogin', 'napCatEndpoint', 'napCatSignature', 'wxKickoutRelogin', 'wxCodeRotate']) {
                 if (Object.hasOwn(body, key)) patch[key] = body[key];
             }
             const loginSettings = store.setLoginSettings
                 ? store.setLoginSettings(patch)
                 : fallbackLoginSettings;
-            if (Object.hasOwn(patch, 'wxKickoutRelogin') && typeof ctx.provider.onWxReloginConfigChanged === 'function') {
+            if ((Object.hasOwn(patch, 'wxKickoutRelogin') || Object.hasOwn(patch, 'wxCodeRotate')) && typeof ctx.provider.onWxReloginConfigChanged === 'function') {
                 ctx.provider.onWxReloginConfigChanged();
             }
             res.json({ ok: true, data: loginSettings });

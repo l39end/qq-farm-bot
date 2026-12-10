@@ -201,12 +201,21 @@ export interface WxKickoutReloginConfig {
   validUntil: string;
 }
 
+export interface WxCodeRotateConfig {
+  enabled: boolean;
+  /** 每轮定时换码的间隔下限（分钟）。 */
+  minIntervalMinutes: number;
+  /** 每轮定时换码的间隔上限（分钟）；每轮在 [min, max] 内随机。 */
+  maxIntervalMinutes: number;
+}
+
 export interface LoginSettings {
   wechatQrLogin: boolean;
   qqQrLogin: boolean;
   napCatEndpoint: string;
   napCatSignature: string;
   wxKickoutRelogin: WxKickoutReloginConfig;
+  wxCodeRotate: WxCodeRotateConfig;
 }
 
 export interface DeviceInfo {

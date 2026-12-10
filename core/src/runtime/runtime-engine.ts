@@ -110,6 +110,7 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         store,
         credentialStore: wxCredentialStore,
         startWorker,
+        restartWorker,
         isAccountRunning: (accountId: string) => !!workers[accountId],
         issueCode: (loginBuffer: string, appId: string) => getNativeWxLoginCode(loginBuffer, appId),
         refreshLoginBuffer: (credential: any, refreshOptions?: any) => wxLogin.refreshLoginBuffer(credential, refreshOptions),

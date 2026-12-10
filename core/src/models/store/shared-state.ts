@@ -33,6 +33,7 @@ const { getDataFile, ensureDataDir } = require('../../config/runtime-paths');
 const { createConfigStorage } = require('./config-storage');
 const { storageError } = require('../../services/json-db');
 const { normalizeWxKickoutRelogin } = require('../../services/wx-login/reconnect-config');
+const { normalizeWxCodeRotate } = require('../../services/wx-login/code-rotate-config');
 
 const STORE_FILE: string = getDataFile('store.json');
 const ACCOUNTS_FILE: string = getDataFile('accounts.json');
@@ -73,6 +74,11 @@ const DEFAULT_LOGIN_SETTINGS: LoginSettings = {
         delayMinutes: 0,
         dailyLimit: 5,
         validUntil: '',
+    },
+    wxCodeRotate: {
+        enabled: false,
+        minIntervalMinutes: 55,
+        maxIntervalMinutes: 65,
     },
 };
 
@@ -144,6 +150,9 @@ function loadGlobalConfig(): void {
                     ...data.loginSettings,
                     wxKickoutRelogin: normalizeWxKickoutRelogin(
                         data.loginSettings.wxKickoutRelogin || DEFAULT_LOGIN_SETTINGS.wxKickoutRelogin,
+                    ),
+                    wxCodeRotate: normalizeWxCodeRotate(
+                        data.loginSettings.wxCodeRotate || DEFAULT_LOGIN_SETTINGS.wxCodeRotate,
                     ),
                 };
             }

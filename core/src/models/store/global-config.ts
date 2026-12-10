@@ -3,6 +3,7 @@ export {};
 
 const { DEFAULT_CLIENT_VERSION, DEFAULT_WX_CLIENT_VERSION, DEFAULT_TIME_ZONE, normalizeTimeZone, resolveClientVersionUpdatedAt } = require('../../config/config');
 const { normalizeWxKickoutRelogin } = require('../../services/wx-login/reconnect-config');
+const { normalizeWxCodeRotate } = require('../../services/wx-login/code-rotate-config');
 
 const sharedState = require('./shared-state');
 
@@ -99,6 +100,7 @@ function normalizeLoginSettings(input: unknown): LoginSettings {
         napCatEndpoint: typeof src.napCatEndpoint === 'string' ? src.napCatEndpoint.trim() : DEFAULT_LOGIN_SETTINGS.napCatEndpoint,
         napCatSignature: typeof src.napCatSignature === 'string' ? src.napCatSignature.trim() : DEFAULT_LOGIN_SETTINGS.napCatSignature,
         wxKickoutRelogin: normalizeWxKickoutRelogin(src.wxKickoutRelogin),
+        wxCodeRotate: normalizeWxCodeRotate(src.wxCodeRotate),
     };
 }
 
@@ -114,6 +116,9 @@ function setLoginSettings(cfg: Partial<LoginSettings> | undefined): LoginSetting
     }
     if (cfg?.wxKickoutRelogin && typeof cfg.wxKickoutRelogin === 'object') {
         merged.wxKickoutRelogin = { ...current.wxKickoutRelogin, ...cfg.wxKickoutRelogin };
+    }
+    if (cfg?.wxCodeRotate && typeof cfg.wxCodeRotate === 'object') {
+        merged.wxCodeRotate = { ...current.wxCodeRotate, ...cfg.wxCodeRotate };
     }
     const next = normalizeLoginSettings(merged);
     if (next.qqQrLogin && (!next.napCatEndpoint || !next.napCatSignature)) {

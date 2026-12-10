@@ -8,6 +8,7 @@ import AccountFeatureSettings from '@/components/settings/AccountFeatureSettings
 import AccountSettingsTab from '@/components/settings/AccountSettingsTab.vue'
 import OfflineReminderCard from '@/components/settings/OfflineReminderCard.vue'
 import WxKickoutReloginCard from '@/components/settings/WxKickoutReloginCard.vue'
+import WxCodeRotateCard from '@/components/settings/WxCodeRotateCard.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import SegmentedTabs from '@/components/ui/SegmentedTabs.vue'
 import { useAccountSettings } from '@/composables/settings/useAccountSettings'
@@ -137,11 +138,14 @@ const {
 
 const {
   wxKickoutReloginConfig,
+  wxCodeRotateConfig,
   wxKickoutReloginStatus,
   wxKickoutReloginError,
   wxKickoutReloginSaving,
+  wxCodeRotateSaving,
   loadWxKickoutRelogin,
   saveWxKickoutRelogin,
+  saveWxCodeRotate,
 } = useWxKickoutRelogin({ currentAccountId, showAlert })
 
 const {
@@ -341,6 +345,13 @@ onMounted(async () => {
             :error="wxKickoutReloginError"
             :saving="wxKickoutReloginSaving"
             @save="saveWxKickoutRelogin"
+          />
+          <WxCodeRotateCard
+            v-model:config="wxCodeRotateConfig"
+            :status="wxKickoutReloginStatus"
+            :error="wxKickoutReloginError"
+            :saving="wxCodeRotateSaving"
+            @save="saveWxCodeRotate"
           />
         </div>
 
