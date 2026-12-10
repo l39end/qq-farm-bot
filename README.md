@@ -197,7 +197,7 @@ TZ=Asia/Shanghai
 
 Docker 数据通过宿主机目录 `./data/` 持久化（相对 compose 文件所在目录；可在 `.env` 中用 `DATA_DIR` 覆盖，例如 `DATA_DIR=../data`）。`docker compose down` 不会删除这个目录；不要手工删除 `data/`，也不要执行 `docker compose down -v` 来清数据。
 
-Compose 使用根目录作为构建上下文，Dockerfile 位于 `core/Dockerfile`。镜像构建阶段固定使用 Node `20.19.6` 和 pnpm `10.30.2`，通过 BuildKit 缓存 pnpm store，并在相互独立的阶段构建 Web、Core 和生产依赖；仅修改一侧源码时可直接复用另一侧缓存。运行阶段只保留生产依赖、编译产物、协议定义、游戏配置和 TSDK WASM。容器内部固定监听 `3007`，根目录 `.env` 中的 `PORT` 只用于宿主机端口映射。
+Compose 使用根目录作为构建上下文，Dockerfile 位于 `core/Dockerfile`。构建阶段默认复用本机已有的 `node:20-alpine` 基础镜像（需 Node 20.19+），也可以通过 `.env` 的 `NODE_IMAGE` 固定为 `node:20.19.6-alpine3.21` 以保证可复现；通过 BuildKit 缓存 pnpm store，并在相互独立的阶段构建 Web、Core 和生产依赖；仅修改一侧源码时可直接复用另一侧缓存。运行阶段只保留生产依赖、编译产物、协议定义、游戏配置和 TSDK WASM。容器内部固定监听 `3007`，根目录 `.env` 中的 `PORT` 只用于宿主机端口映射。
 
 依赖源默认使用 npm 官方源；网络受限时可以在根目录 `.env` 中覆盖构建参数后重新构建：
 

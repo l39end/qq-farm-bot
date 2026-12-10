@@ -4,7 +4,8 @@ services:
       context: .
       dockerfile: core/Dockerfile
       args:
-        NODE_IMAGE: ${NODE_IMAGE:-node:20.19.6-alpine3.21}
+        # 默认复用本机已有的 node:20-alpine；如需可复现构建，可在 .env 里改回 node:20.19.6-alpine3.21
+        NODE_IMAGE: ${NODE_IMAGE:-node:20-alpine}
         PNPM_VERSION: ${PNPM_VERSION:-10.30.2}
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org/}
     image: qq-farm-bot:latest

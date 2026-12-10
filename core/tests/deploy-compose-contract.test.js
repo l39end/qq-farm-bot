@@ -9,6 +9,7 @@ const read = file => fs.readFileSync(path.join(ROOT, file), 'utf8');
 test('compose 数据目录使用相对 bind mount，不再声明命名卷', () => {
     const compose = read('docker-compose.yml');
     assert.match(compose, /\$\{DATA_DIR:-\.\/data\}:\/app\/core\/data/);
+    assert.match(compose, /NODE_IMAGE:-node:20-alpine/);
     assert.doesNotMatch(compose, /qq-farm-data/);
     assert.doesNotMatch(compose, /qq-farm-logs/);
     assert.doesNotMatch(compose, /^volumes:/m);
