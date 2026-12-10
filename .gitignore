@@ -2,6 +2,25 @@
 node_modules/
 bun.lock
 
+# Local environment overrides (sample files stay tracked)
+.env
+.env.*
+!.env.example
+!.env.compose.example
+!.env.nas.example
+
+# Docker Compose local overrides
+docker-compose.override.yml
+docker-compose.override.yaml
+
+# Local runtime data when DATA_DIR points inside the repository
+/data/
+/runtime/
+
+# Local secrets
+.secrets/
+*.secret
+
 # Build output
 core/dist/
 web/dist/

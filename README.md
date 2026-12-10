@@ -5,6 +5,17 @@
 > [!IMPORTANT]
 > 首次启动会创建默认管理员 `admin` / `admin`，Web 面板默认端口为 `3007`。对外部署后请立即修改密码，并避免将未加防护的管理端口直接暴露到公网。
 
+## 本仓库说明
+
+这是 [muyuewang/qq-farm-bot-404](https://github.com/muyuewang/qq-farm-bot-404) 的个人维护分支，在上游基础上增加了微信定时换码（随机区间）等定制功能；主要功能、游戏协议资源与部署方式均来自上游。
+
+### 上游与致谢
+
+- 直接上游：[muyuewang/qq-farm-bot-404](https://github.com/muyuewang/qq-farm-bot-404)
+- 更早来源：[liyangpengs/qq-farm-bot](https://github.com/liyangpengs/qq-farm-bot)
+
+上游项目未附带 LICENSE。本仓库仅用于个人学习与研究，不对上游代码、游戏协议与图片资源主张额外授权；如需再分发或商业使用，请先联系原作者。
+
 ## 项目截图
 |  |  |
 | --- | --- |
