@@ -186,6 +186,8 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         let record: any;
         try { record = credentialStore.get(key); } catch { return false; }
         if (!record || !record.loginBuffer) return false;
+        // 与自动连回一致：不支持续期的扫码渠道（如雷电）定时换码也无法长期维持，直接跳过。
+        if (!record.refreshToken || !getChannel(record.provider).canRefresh) return false;
         const expectedGeneration = generation(key);
         const delayMs = mode === 'retry'
             ? randomBetween(ROTATE_RETRY_MIN_MS, ROTATE_RETRY_MAX_MS)
