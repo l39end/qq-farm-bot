@@ -555,6 +555,8 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         if (!cfg.enabled) return false;
         const account = findAccount(key);
         if (!account || !isWxPlatform(account.platform)) return false;
+        // 手动停止会把 autoStart 落盘为 false；此时即使收到迟到的掉线事件也不能自动拉起。
+        if (account.autoStart === false) return false;
         let record: any;
         try { record = credentialStore.get(key); } catch { return false; }
         if (!record || !record.loginBuffer) {
@@ -600,7 +602,8 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
         // 等待期间只滚动长凭据，不提前申请 Code 或启动 Worker。
         armKeepalive(key, 'normal');
         const delayText = `${custom ? '自定义 ' : ''}${formatDelay(delayMs)}`;
-        safeAccountLog('kickout_relogin_scheduled', `被踢下线或登录态失效，${delayText}后自动连回（今日第 ${recovery.attempts + 1} 次）`, key, account.name, {
+        const reasonText = reason === 'disconnect' ? '连接已断开' : '被踢下线或登录态失效';
+        safeAccountLog('kickout_relogin_scheduled', `${reasonText}，${delayText}后自动连回（今日第 ${recovery.attempts + 1} 次）`, key, account.name, {
             reason, delayMs, attempt: recovery.attempts + 1, custom,
         });
         safeLog('系统', `账号 ${account.name} ${delayText}后自动尝试连回`, {
@@ -612,8 +615,10 @@ function createWxKickoutRecoveryService(deps: RecoveryDeps) {
     function onTerminalEvent(accountId: string, kind: string, payload: any = {}): boolean {
         const key = keyOf(accountId);
         if (kind === 'kickout') return scheduleKickoutRelogin(key, 'kickout', payload);
-        // WS 400 表示旧登录态已被拒绝；普通 ws_close / heartbeat_timeout 保持既有停止策略。
         if (kind === 'ws_400') return scheduleKickoutRelogin(key, 'ws_400', payload);
+        // 心跳超时/普通断线同样需要新 Code 才能重连：服务端维护或网络恢复后自动连回，
+        // 否则账号会一直停在 disconnect_stop，直到人工启动或重新扫码。
+        if (kind === 'disconnect') return scheduleKickoutRelogin(key, 'disconnect', payload);
         return false;
     }
 

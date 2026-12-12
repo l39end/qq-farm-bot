@@ -393,12 +393,22 @@ test('并发换码只执行一次；服务端返回旧 Code 时绝不重放', as
     assert.equal(replay.logs.some(entry => entry.action === 'auto_relogin_failed'), true);
 });
 
-test('仅被踢/WS 400 触发；非微信、无凭据、普通断线和开关关闭都不排程', t => {
+test('被踢、WS 400 与普通断线都会排程；非微信、无凭据、开关关闭不排程', t => {
     const h = createHarness();
     t.after(h.cleanup);
-    assert.equal(h.service.onTerminalEvent('1', 'disconnect', { source: 'heartbeat_timeout' }), false);
+    // 心跳超时/普通断线也要自动连回，避免服务端维护后一直停在 disconnect_stop。
+    assert.equal(h.service.onTerminalEvent('1', 'disconnect', { source: 'heartbeat_timeout' }), true);
+    assert.equal(h.scheduler.has('relogin_1'), true);
+    assert.equal(h.scheduler.getDelay('relogin_1'), 5 * MINUTE);
+    h.service.onManualStop('1');
+
     assert.equal(h.service.onTerminalEvent('1', 'ws_400', { code: 400 }), true);
     h.service.onManualStop('1');
+
+    // 面板手动停止会写 autoStart=false；迟到的掉线事件不能把账号重新拉起。
+    h.accounts[0].autoStart = false;
+    assert.equal(h.service.onTerminalEvent('1', 'disconnect', {}), false);
+    h.accounts[0].autoStart = true;
 
     h.accounts[0].platform = 'qq';
     assert.equal(h.service.onTerminalEvent('1', 'kickout', {}), false);
@@ -406,6 +416,7 @@ test('仅被踢/WS 400 触发；非微信、无凭据、普通断线和开关关
 
     h.settings.wxKickoutRelogin.enabled = false;
     assert.equal(h.service.onTerminalEvent('1', 'kickout', {}), false);
+    assert.equal(h.service.onTerminalEvent('1', 'disconnect', {}), false);
     h.settings.wxKickoutRelogin.enabled = true;
 
     h.credentialStore.delete('1');
