@@ -21,6 +21,9 @@ docker-compose.override.yaml
 .secrets/
 *.secret
 
+# Local host / credential notes
+10.2.1.12.txt
+
 # Build output
 core/dist/
 web/dist/

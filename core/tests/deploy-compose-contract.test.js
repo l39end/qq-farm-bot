@@ -24,3 +24,8 @@ test('README 与更新器文档说明宿主机数据目录', () => {
     assert.match(updater, /\.\/data/);
     assert.match(updater, /DATA/);
 });
+
+test('.gitignore 忽略本地主机与凭据笔记', () => {
+    const ignore = read('.gitignore');
+    assert.match(ignore, /^10\.2\.1\.12\.txt$/m);
+});
