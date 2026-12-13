@@ -34,6 +34,7 @@ const PATHS = [
   'web/public/activity-assets/chuanshu/',
   'web/src/components/activity/ChuanShuActivityPanel.vue',
   'web/src/components/activity/gameplays/',
+  'web/src/components/activity/gameplays/chuanshu/ChuanshuMemoryTab.vue',
   'web/src/components/pet/',
   'web/src/components/settings/AccountFeatureSettings.vue',
   'web/src/constants/activity-windows.ts',
@@ -88,7 +89,8 @@ test('路由 → provider → worker 三段手写白名单方法名齐全', () =
 test('自动化开关在类型、默认配置、设置页三处口径一致', () => {
   const keys = [
     'travel_auto_enabled', 'travel_auto_claim_letter', 'travel_auto_claim_settle',
-    'travel_auto_claim_pass', 'travel_auto_start_trip', 'travel_auto_buy_food',
+    'travel_auto_claim_pass', 'travel_auto_claim_initial', 'travel_auto_claim_card',
+    'travel_auto_invite', 'travel_auto_accept_invite', 'travel_auto_buy_food',
     'travel_auto_buy_allow_gold', 'travel_auto_buy_allow_coupon',
     'travel_auto_buy_allow_diamond', 'travel_auto_guard_swap',
   ]
@@ -102,6 +104,15 @@ test('自动化开关在类型、默认配置、设置页三处口径一致', ()
       continue // 货币开关只在二级展开里出现，按 UI 规则不强制每个都直接绑定
     assert.ok(settings.includes(`automation.automation.${key}`), `设置页缺少 ${key}`)
   }
+  // 同游白名单是数组项，三处都要声明为数组，不能被布尔归一化吃掉。
+  for (const key of ['travel_auto_invite_uids', 'travel_auto_accept_uids']) {
+    assert.match(types, new RegExp(`${key}: string\\[\\]`), `配置类型缺少 ${key}`)
+    assert.match(defaults, new RegExp(`${key}:`), `默认配置缺少 ${key}`)
+    assert.ok(settings.includes(key), `设置页缺少 ${key}`)
+  }
+  // 旧自动出游开关只保留在配置层兼容旧账号，设置页不再展示。
+  assert.match(types, /travel_auto_start_trip: boolean/)
+  assert.doesNotMatch(settings, /automation\.automation\.travel_auto_start_trip/)
   // 活动有效期外不显示自动化卡片，也不计入已开启开关数。
   assert.match(settings, /<section v-if="showChuanshuActivity"/)
   assert.match(settings, /showChuanshuActivity\.value\s*\?\s*\['travel_auto_enabled'/)
@@ -116,14 +127,23 @@ test('前端 store 的接口路径与后端路由逐一对上', () => {
   const paths = [...store.matchAll(/api\.(?:get|post)\(\s*['"`](\/api\/activity-center\/travel[^'"`$]*)/g)].map(m => m[1])
   assert.ok(paths.length >= 14, `应解析出至少 14 个接口，实际 ${paths.length}`)
   for (const path of paths) {
-    // 邀请接受/拒绝是运行时拼出来的动态段，路由上分成两条固定路径。
-    if (path === '/api/activity-center/travel/invite/') {
-      assert.match(routes, /\/invite\/accept/)
-      assert.match(routes, /\/invite\/refuse/)
+    // 分区刷新与明信片社交是运行时拼出来的动态段，路由上分成固定路径。
+    if (path === '/api/activity-center/travel/') {
+      assert.match(routes, /\/travel\/trip/)
+      assert.match(routes, /\/travel\/memory/)
+      assert.match(routes, /\/travel\/invites/)
+      continue
+    }
+    if (path === '/api/activity-center/travel/card/') {
+      assert.match(routes, /\/card\/gift/)
+      assert.match(routes, /\/card\/request/)
       continue
     }
     assert.ok(routes.includes(`'${path}'`), `路由未登记 ${path}`)
   }
+  // 游戏里收到邀请只有「不点」或「接受」，拒绝动作已下线。
+  assert.doesNotMatch(routes, /\/invite\/refuse/)
+  assert.doesNotMatch(store, /refuseTravelInvite/)
 })
 
 test('活动窗口常量与后端协议抓包时间一致，活动卡片按时间状态管理', () => {
@@ -171,6 +191,29 @@ test('令牌别名覆盖旅行组件用到的全部 --ui-* 变量', () => {
   for (const name of used) {
     assert.match(tokens, new RegExp(`${name}:\\s*`), `令牌层缺少 ${name}`)
   }
+})
+
+test('出发页交互：看护条件、收回确认、邀请待响应与降级名单', () => {
+  const trip = source('web/src/components/activity/gameplays/chuanshu/ChuanshuTripTab.vue')
+  // 休息中的狗仍能点看护；只有选中的正是看家那只时才弹收回确认
+  assert.match(trip, /休息中的狗也能 DeployDog 看家/)
+  assert.match(trip, /guardDog\.value && guardDog\.value\.id === dogId\.value/)
+  assert.match(trip, /const companionCount = computed\(\(\) => mates\.value\.length\)/)
+  assert.match(trip, /v-else-if="row\.pending"/)
+  assert.match(trip, /person__state--pending/)
+  const store = source('web/src/stores/travel.ts')
+  assert.match(store, /next\.invites\?\.degraded/)
+  assert.match(store, /result\?\.autoSettled/)
+  assert.match(store, /pending: boolean/)
+})
+
+test('明信片碎片文案说清「通用碎片」与解锁成本', () => {
+  const memory = source('web/src/components/activity/gameplays/chuanshu/ChuanshuMemoryTab.vue')
+  assert.ok(memory.includes('需 ${card.cost} 碎片'))
+  assert.ok(memory.includes('持有 {{ fragmentCount }}'))
+  assert.ok(memory.includes('通用碎片，所有明信片共用'))
+  assert.ok(memory.includes('v-if="!pickedCard.owned" class="frag"'))
+  assert.ok(!memory.includes('×{{ row.count }}'), '好友持卡人数不再展示误导性的张数')
 })
 
 test('素材清单、本地文件与 sha256 逐一对应', () => {

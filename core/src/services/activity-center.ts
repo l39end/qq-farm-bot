@@ -572,6 +572,11 @@ async function getCurrentYishuHuanfuActivity() {
 const travelService = createTravelService({
     types, sendMsgAsync, getBag, getBagItems, getServerTimeSec,
     int64String, int64Number, itemDto, businessError, serializeMutation,
+    // 明信片持卡回包（GetFriendCardCounts）只有 uid，没有昵称：缺名字时回退到好友列表。
+    // 好友列表自己会合并同优先级请求，这里按低优先级取，不抢巡田/活动的通道。
+    getFriendList: (forceSync: boolean, priority: 'low' | 'normal') => (
+        require('./friend/api').getAllFriends(forceSync, priority)
+    ),
 });
 
 function serializeMutation<T>(operation: () => Promise<T>): Promise<T> {
@@ -642,15 +647,25 @@ module.exports = {
     forgetYishuHuanfuShareKey: yishuHuanfuService.forgetYishuHuanfuShareKey,
     // 川蜀纪行 · 宠物旅行
     getTravelActivity: travelService.getTravelActivity,
+    getTravelTrip: travelService.getTravelTrip,
+    getTravelMemory: travelService.getTravelMemory,
+    getTravelInvites: travelService.getTravelInvites,
     getTravelMap: travelService.getTravelMap,
     getTravelDiaries: travelService.getTravelDiaries,
     getTravelPass: travelService.getTravelPass,
+    /** 明信片：碎片解锁 + 好友持卡查询 + 社交收件箱（CardBookService） */
     getTravelCardHolders: travelService.getTravelCardHolders,
+    getTravelCardInbox: travelService.getTravelCardInbox,
+    giftTravelCard: travelService.giftTravelCard,
+    requestTravelCard: travelService.requestTravelCard,
+    claimTravelCardGift: travelService.claimTravelCardGift,
+    agreeTravelCardRequest: travelService.agreeTravelCardRequest,
+    declineTravelCardRequest: travelService.declineTravelCardRequest,
+    markTravelCardsRead: travelService.markTravelCardsRead,
     claimTravelPass: travelService.claimTravelPass,
     placeTravelItem: travelService.placeTravelItem,
     sendTravelInvite: travelService.sendTravelInvite,
     acceptTravelInvite: travelService.acceptTravelInvite,
-    refuseTravelInvite: travelService.refuseTravelInvite,
     claimTravelInitialItem: travelService.claimTravelInitialItem,
     claimTravelLetter: travelService.claimTravelLetter,
     claimTravelSettle: travelService.claimTravelSettle,
