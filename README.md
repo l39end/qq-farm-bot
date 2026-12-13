@@ -394,6 +394,7 @@ pnpm -C core exec tsx ../tools/audit-capture-compatibility.js <capture-dir>
 - [好友宠物缓存与每日同步](docs/friend-pet-cache.md)
 - [个人页宠物协议](docs/pet-protocols.md)
 - [口令码兑换协议与实现](docs/giftcode-20261201.md)
+- [上游自动同步](docs/upstream-sync.md)
 
 ## 免责声明
 

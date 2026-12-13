@@ -1,0 +1,147 @@
+name: Upstream sync
+
+on:
+  schedule:
+    # 每小时 :17 检查一次上游；GitHub 的定时任务可能延迟几分钟。
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/muyuewang/qq-farm-bot-404.git
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        id: fetch
+        run: |
+          git remote add upstream "$UPSTREAM_REPO" 2>/dev/null || git remote set-url upstream "$UPSTREAM_REPO"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          UPSTREAM_SHA=$(git rev-parse "upstream/$UPSTREAM_BRANCH")
+          echo "sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
+            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with upstream."
+            exit 0
+          fi
+          echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+          git log --oneline --no-merges "HEAD..upstream/$UPSTREAM_BRANCH" | head -30 > /tmp/commits.txt
+          cat /tmp/commits.txt
+
+      - name: Merge upstream
+        id: merge
+        if: steps.fetch.outputs.up_to_date == 'false'
+        run: |
+          SHORT=$(printf '%s' "${{ steps.fetch.outputs.sha }}" | cut -c1-7)
+          BRANCH="sync/upstream-$(date -u +%Y%m%d)-$SHORT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          git switch -C "$BRANCH"
+          if git merge --no-edit "upstream/$UPSTREAM_BRANCH"; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            git diff --name-only --diff-filter=U > /tmp/conflicts.txt
+            echo "Conflicts:"
+            cat /tmp/conflicts.txt
+            git merge --abort
+          fi
+
+      - name: Setup Node
+        if: steps.merge.outputs.merged == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        if: steps.merge.outputs.merged == 'true'
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.30.2 --activate
+          pnpm install --frozen-lockfile
+
+      - name: Build and test
+        id: verify
+        if: steps.merge.outputs.merged == 'true'
+        continue-on-error: true
+        run: |
+          pnpm -C core build:ts
+          pnpm -C web typecheck
+          pnpm -C web build
+          pnpm -C core test
+          pnpm -C web test
+
+      - name: Push merged result
+        id: push
+        if: steps.merge.outputs.merged == 'true' && steps.verify.outcome == 'success'
+        continue-on-error: true
+        run: |
+          git push origin HEAD
+          git push origin HEAD:main
+
+      - name: Notify
+        if: always() && steps.fetch.outputs.up_to_date == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BARK_URL: ${{ secrets.BARK_URL }}
+          MERGED: ${{ steps.merge.outputs.merged }}
+          VERIFIED: ${{ steps.verify.outcome }}
+          PUSHED: ${{ steps.push.outcome }}
+        run: |
+          TITLE=""
+          BODY=""
+          FAIL=0
+          if [ "$MERGED" != "true" ]; then
+            TITLE="上游同步冲突，需要手动处理"
+            BODY=$(printf '上游有新提交，但自动合并冲突。\n\n冲突文件:\n%s\n\n本地处理:\ngit fetch upstream\ngit merge upstream/main' "$(cat /tmp/conflicts.txt 2>/dev/null || echo '(无法读取冲突列表)')")
+            FAIL=1
+          elif [ "$VERIFIED" != "success" ]; then
+            TITLE="上游已合并，但构建/测试失败"
+            BODY=$(printf '自动合并成功，但构建或测试未通过，未推送。\n\n上游提交:\n%s' "$(cat /tmp/commits.txt 2>/dev/null || echo '(无法读取提交列表)')")
+            FAIL=1
+          elif [ "$PUSHED" != "success" ]; then
+            TITLE="上游同步已通过，但推送失败"
+            BODY=$(printf '合并与测试通过，但 git push 失败（检查分支保护或权限）。\n\n上游提交:\n%s' "$(cat /tmp/commits.txt 2>/dev/null || echo '(无法读取提交列表)')")
+            FAIL=1
+          else
+            TITLE="已自动同步上游"
+            BODY=$(printf '已自动合并并推送 main。\n\n上游提交:\n%s\n\nNAS 更新:\ngit pull && docker compose build && docker compose up -d' "$(cat /tmp/commits.txt 2>/dev/null || echo '(无法读取提交列表)')")
+          fi
+
+          echo "$TITLE"
+          echo "$BODY"
+
+          if [ -n "$BARK_URL" ]; then
+            jq -n --arg title "$TITLE" --arg body "$BODY" '{title:$title, body:$body, group:"qq-farm"}' \
+              | curl -fsS -X POST "$BARK_URL" -H 'Content-Type: application/json' --data @- >/dev/null || true
+          fi
+
+          if [ "$FAIL" = "1" ]; then
+            ISSUE_NUM=$(gh issue list --state open --json number,title --jq '.[] | select(.title == "上游同步需要人工处理") | .number' 2>/dev/null | head -n1 || true)
+            if [ -n "$ISSUE_NUM" ]; then
+              gh issue comment "$ISSUE_NUM" --body "$BODY"
+            else
+              gh issue create --title "上游同步需要人工处理" --body "$BODY"
+            fi
+            exit 1
+          fi
