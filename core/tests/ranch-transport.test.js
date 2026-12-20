@@ -88,14 +88,17 @@ test('已经位于牧场场景时不重复登录，也不做恢复', async () =>
     assert.deepEqual(h.events, []);
 });
 
-test('场景恢复失败要标记重新登录，并把结果标成未确认', async () => {
+test('场景恢复失败重试两次仍失败时只标记未确认，不再销毁会话', async () => {
     const h = loadTransport({ globalSceneId: 1, restoreFails: true });
     const { result } = await h.enterScene();
     assert.equal(result.sceneRestored, false);
     assert.equal(result.refreshRequired, true);
-    assert.match(result.notice, /重新登录/);
-    assert.ok(h.events.some(e => e.kind === 'invalidate'), '未确认的场景必须失效，避免后续操作沿用错误状态');
-    assert.ok(h.events.some(e => e.kind === 'warn'));
+    assert.doesNotMatch(result.notice, /重新登录/);
+    assert.match(result.notice, /刷新页面核对/);
+    assert.ok(!h.events.some(e => e.kind === 'invalidate'), '场景恢复失败不能强制断线重登');
+    const restores = h.events.filter(e => e.kind === 'login' && e.id === 1);
+    assert.equal(restores.length, 3, '首次恢复失败后应再重试两次');
+    assert.ok(h.events.some(e => e.kind === 'warn' && /重试仍失败/.test(e.message)));
 });
 
 test('场景恢复只是请求超时时不得销毁会话，把判死交给心跳策略', async () => {
@@ -155,6 +158,15 @@ test('写入请求在发送前复核开关，关闭后不得发包', async () =>
     const allowed = loadTransport({ contextChecks: [] });
     await allowed.runWrite('harvest', { all: true });
     assert.deepEqual(allowed.events.map(e => e.kind), ['attempt', 'onSent']);
+});
+
+test('面板进入牧场场景不等待自动化任务最小间隔', async () => {
+    const { runExclusiveAutomationTask } = require('../dist/services/automation-lock');
+    const h = loadTransport({ globalSceneId: 1 });
+    await runExclusiveAutomationTask('prior-automation', () => {});
+    const startedAt = Date.now();
+    await h.enterScene();
+    assert.ok(Date.now() - startedAt < 800, 'inScene 应传 skipGap，避免面板读被 1.5s 间隔拖慢');
 });
 
 test('并发巡查串行执行，第二个任务等第一个恢复场景后才进入牧场', async () => {
