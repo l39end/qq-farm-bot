@@ -262,6 +262,24 @@ const CHANGED_PATHS = [
   'core/tests/qingmei-mall-offer.test.js',
   'stop.bat',
   'web/src/utils/bulk-account-settings.mjs',
+  // iOS Safari 移动端视口、安全区与账号菜单点击修复
+  'web/src/App.vue',
+  'web/src/components/Sidebar.vue',
+  'web/src/components/TopAccountMenu.vue',
+  'web/src/style.css',
+  // 修改登录密码迁到系统配置
+  'web/src/components/settings/PasswordSettingsCard.vue',
+  'web/src/views/Login.vue',
+  // 牧场总开关语义调整与栏舍异常物具体化
+  'core/src/config/ranch-automation.ts',
+  'core/src/services/ranch/automation.ts',
+  'core/src/services/task.ts',
+  'web/src/components/ranch/RanchAnimalsPanel.vue',
+  'web/src/components/ranch/RanchFriendsPanel.vue',
+  'web/src/composables/settings/useAutomationSettings.ts',
+  // 自动化任务最小间隔与低频任务相位错峰
+  'core/src/services/automation-lock.ts',
+  'core/src/services/scheduler.ts',
 ];
 
 test('本次改动路径清单非空且无重复', () => {
