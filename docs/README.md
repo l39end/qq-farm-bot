@@ -18,6 +18,7 @@
 | [个人页宠物协议](pet-protocols.md) | 图鉴状态位、激活/上场/收回、狗粮与守护记录的抓包结论 | 宠物功能维护者 |
 | [口令码兑换协议与实现](giftcode-20261201.md) | 口令码 RedeemGiftCode 抓包证据、错误码、批量兑换边界 | 后端和协议维护者 |
 | [上游自动同步](upstream-sync.md) | GitHub Actions 定时合并上游、构建测试、推送与 Bark/Issue 提醒 | 仓库维护者 |
+| [应用宝2扫码与自动续期](appstore2-implementation-outline.md) | 独立 guid 注册扫码、只滚 token 预检、掉线重连、验收与回滚（[验收手册](appstore2-acceptance.md)） | 微信登录、协议和后端维护者 |
 
 ## 维护约定
 

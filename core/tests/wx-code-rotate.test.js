@@ -90,6 +90,7 @@ function createHarness(options = {}) {
         refreshToken: 'rt1',
         accessToken: 'at1',
         loginType: 'WX',
+        provider: options.provider || 'appstore',
         expiresAt: nowRef.value + 7200 * MINUTE,
         expiresIn: 7200,
         observedAt: nowRef.value,
@@ -265,4 +266,21 @@ test('定时换码源码契约：配置归一化与恢复服务保持接线', ()
     const recoverySource = fs.readFileSync(path.resolve(__dirname, '../..', recoveryFile), 'utf8');
     assert.match(recoverySource, /'rotate'/);
     assert.match(recoverySource, /restartWorker!\(persisted\)/);
+});
+
+test('应用宝2渠道启用定时换码时也走重启流程，且不改写 autoStart', async t => {
+    const h = createHarness({ enabled: true, provider: 'appstore2' });
+    t.after(h.cleanup);
+    h.accounts[0].autoStart = false;
+
+    h.service.rescheduleAll();
+    assert.equal(h.scheduler.has('wx_rotate_1'), true);
+
+    await h.scheduler.run('wx_rotate_1');
+
+    assert.equal(h.issued.length, 1);
+    assert.equal(h.restarted.length, 1);
+    assert.equal(h.started.length, 0);
+    assert.equal(h.accounts[0].code, 'new-code-1');
+    assert.equal(h.accounts[0].autoStart, false, '定时换码不应把账号重新标记为自动启动');
 });
