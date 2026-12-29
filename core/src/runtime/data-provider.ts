@@ -6,6 +6,8 @@ interface DataProviderOptions {
     workers: Record<string, any>;
     globalLogs: any[];
     accountLogs: any[];
+    /** 低频场景日志的独立留存；未注入时按场景读取返回空。 */
+    sceneLogs?: { list: (accountId: string, scene: string) => any[]; clear: (accountId?: string) => void };
     store: any;
     getAccounts: () => any;
     callWorkerApi: (accountId: string, method: string, ...args: any[]) => Promise<any>;
@@ -34,6 +36,7 @@ function createDataProvider(options: DataProviderOptions) {
         workers,
         globalLogs,
         accountLogs,
+        sceneLogs,
         store,
         getAccounts,
         callWorkerApi,
@@ -122,6 +125,9 @@ function createDataProvider(options: DataProviderOptions) {
             }
             if (!accountId) return [];
             const accId = String(accountId || '');
+            // 场景日志从独立留存里取：共用缓冲里的早已被农场日志挤掉。
+            if (opts.scene)
+                return filterLogs(sceneLogs ? sceneLogs.list(accId, String(opts.scene)) : [], opts).slice(-max);
             return filterLogs(globalLogs.filter(l => String(l.accountId || '') === accId), opts).slice(-max);
         },
 
@@ -134,6 +140,7 @@ function createDataProvider(options: DataProviderOptions) {
 
             if (!rawRef || rawRef === 'all') {
                 globalLogs.length = 0;
+                sceneLogs?.clear();
                 return { cleared: 'all' };
             }
 
@@ -147,6 +154,7 @@ function createDataProvider(options: DataProviderOptions) {
                 }
             }
             const after = globalLogs.length;
+            sceneLogs?.clear(accId);
             return { cleared: before - after, accountId };
         },
 
@@ -160,6 +168,10 @@ function createDataProvider(options: DataProviderOptions) {
         operateRanch: (accountRef: string, action: string, input: any) => callWorkerApi(resolveAccountRefId(accountRef), 'operateRanch', action, input),
         getRestaurantState: (accountRef: string, view = 'overview') => callWorkerApi(resolveAccountRefId(accountRef), 'getRestaurantState', view),
         operateRestaurant: (accountRef: string, action: string, input: any) => callWorkerApi(resolveAccountRefId(accountRef), 'operateRestaurant', action, input),
+        getRestaurantCareer: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getRestaurantCareer'),
+        getRestaurantBag: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getRestaurantBag'),
+        getRestaurantTasks: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getRestaurantTasks'),
+        runRestaurantAutomation: (accountRef: string, automation?: any, options?: any) => callWorkerApi(resolveAccountRefId(accountRef), 'runRestaurantAutomation', automation, options),
         claimIllustratedRewards: (accountRef: string, type: number) => callWorkerApi(resolveAccountRefId(accountRef), 'claimIllustratedRewards', type),
         clearIllustratedNew: (accountRef: string, fruitIds: number[]) => callWorkerApi(resolveAccountRefId(accountRef), 'clearIllustratedNew', fruitIds),
         getSolarCalendar: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'getSolarCalendar'),
@@ -407,9 +419,6 @@ function createDataProvider(options: DataProviderOptions) {
         sendTravelInvite: (accountRef: string, uid: unknown) => (
             callWorkerApi(resolveAccountRefId(accountRef), 'sendTravelInvite', uid)
         ),
-        acceptTravelInvite: (accountRef: string, uid: unknown) => (
-            callWorkerApi(resolveAccountRefId(accountRef), 'acceptTravelInvite', uid)
-        ),
         claimTravelInitialItem: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'claimTravelInitialItem'),
         claimTravelLetter: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'claimTravelLetter'),
         claimTravelSettle: (accountRef: string) => callWorkerApi(resolveAccountRefId(accountRef), 'claimTravelSettle'),
@@ -620,6 +629,9 @@ function createDataProvider(options: DataProviderOptions) {
                 }
                 if (worker && worker.status && worker.status.status && worker.status.status.avatarUrl) {
                     a.avatar = worker.status.status.avatarUrl;
+                }
+                if (worker && worker.status && worker.status.status && Number(worker.status.status.gid) > 0) {
+                    a.gid = worker.status.status.gid;
                 }
             });
             return data;

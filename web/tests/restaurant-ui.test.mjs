@@ -1,24 +1,35 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+// eslint-disable-next-line test/no-import-node-test -- This project uses the Node.js test runner.
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const read = relative => fs.readFileSync(path.join(ROOT, relative), 'utf8')
 const exists = relative => fs.existsSync(path.join(ROOT, relative))
 const ASSET_ROOT = 'web/public/restaurant-assets/'
 const CHANGED_SOURCES = [
+  'core/src/config/account-config-rules.ts',
   'core/src/controllers/admin/commerce-routes.ts',
   'core/src/core/worker-api.ts',
+  'core/src/core/worker.ts',
   'core/src/proto/activitypb.proto',
+  'core/src/proto/careerpb.proto',
   'core/src/proto/corepb.proto',
   'core/src/proto/globalscenepb.proto',
   'core/src/proto/mallpb.proto',
   'core/src/proto/milk-tea.proto',
   'core/src/proto/restaurantpb.proto',
+  'core/src/proto/taskpb.proto',
+  'core/src/proto/visitpb.proto',
   'core/src/runtime/data-provider.ts',
   'core/src/runtime/worker-manager.ts',
+  'core/src/services/career.ts',
+  'core/src/services/task.ts',
+  'core/src/services/restaurant-automation.ts',
+  'core/src/types/config.ts',
   'core/src/utils/network.ts',
   'core/src/utils/proto.ts',
   'core/src/services/restaurant/actions.ts',
@@ -27,6 +38,10 @@ const CHANGED_SOURCES = [
   'core/src/services/restaurant/model.ts',
   'core/src/services/restaurant/state.ts',
   'core/src/services/restaurant/transport.ts',
+  'web/src/api/index.ts',
+  'web/src/components/RestaurantTaskPanel.vue',
+  'web/src/components/settings/RestaurantStrategyPanel.vue',
+  'web/src/components/settings/SettingsSection.vue',
   'web/src/components/Sidebar.vue',
   'web/src/components/SidebarSceneSwitch.vue',
   'web/src/components/ui/SceneSwitch.vue',
@@ -60,17 +75,57 @@ test('餐厅作为第三个全局场景接入侧栏、路由和顶栏兜底开�
   assert.match(topSwitch, /去\$\{SCENE_LABELS\[next\]\}/)
 
   const menu = read('web/src/router/menu.ts')
-  assert.match(menu, /path: 'restaurant'/)
-  assert.match(menu, /scenes: \['restaurant'\]/)
   assert.match(menu, /import\('@\/views\/Restaurant\.vue'\)/)
 
   const sidebar = read('web/src/components/Sidebar.vue')
   assert.match(sidebar, /scene\.value === 'restaurant'/)
   assert.match(sidebar, /SCENE_BRAND\.restaurant/)
+  assert.match(sidebar, /group\.sceneLabels\?\.\[scene\.value\] \?\? group\.label/)
 
   const layout = read('web/src/layouts/DefaultLayout.vue')
-  assert.match(layout, /router\.replace\('\/restaurant'\)/)
   assert.match(layout, /<MysteryMerchantBanner v-if="scene !== 'restaurant'"/)
+})
+
+async function loadMenuConfig() {
+  const { outputText } = ts.transpileModule(read('web/src/router/menu.ts'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return import(`data:text/javascript,${encodeURIComponent(outputText)}`)
+}
+
+test('餐厅分区复用农场侧栏入口，URL 不再带 /restaurant 前缀', async () => {
+  const { MENU_GROUPS, getSceneMenuItems, menuRoutes } = await loadMenuConfig()
+  const farm = getSceneMenuItems('farm')
+  const restaurant = getSceneMenuItems('restaurant')
+  const sharedSections = [['', 'overview'], ['personal', 'personal'], ['friends', 'friends'], ['activity', 'activity'], ['shop', 'mall'], ['illustrated', 'recipes'], ['settings', undefined]]
+  for (const [routePath, section] of sharedSections) {
+    const item = farm.find(entry => entry.path === routePath)
+    assert.ok(item, `缺少共用路径 /${routePath}`)
+    assert.equal(restaurant.find(entry => entry.path === routePath), item, `餐厅未复用 /${routePath}`)
+    assert.equal(item.sceneViews?.restaurant?.props?.page, section)
+  }
+  // 餐厅自动化开关收进「设置 → 账号设置」的餐厅卡片，侧栏不再单列策略入口。
+  assert.ok(menuRoutes.every(item => item.path !== 'strategy'))
+  assert.deepEqual(restaurant, farm.filter(item => !['pet', 'analytics', 'currency-ledger'].includes(item.path)))
+
+  const pathsInGroup = group => restaurant.filter(item => item.group === group).map(item => item.path)
+  assert.equal(MENU_GROUPS[0].sceneLabels?.restaurant, '经营')
+  assert.deepEqual(pathsInGroup(undefined), [''])
+  assert.deepEqual(pathsInGroup('farm'), ['personal', 'friends', 'activity'])
+  assert.deepEqual(pathsInGroup('asset'), ['shop', 'illustrated'])
+  assert.deepEqual(pathsInGroup('data'), [])
+  assert.deepEqual(pathsInGroup('system'), ['settings'])
+  assert.equal(new Set(menuRoutes.map(item => item.path)).size, menuRoutes.length)
+  assert.ok(menuRoutes.every(item => !/^restaurant(?:\/|$)/.test(item.path)))
+
+  const router = read('web/src/router/index.ts')
+  assert.match(router, /component: sceneRouteComponent\(route\)/)
+  assert.match(router, /const variant = variants\[sceneStore\.scene\]/)
+  const layout = read('web/src/layouts/DefaultLayout.vue')
+  assert.match(layout, /getSceneMenuItems\(scene\.value\)/, '直达路由与侧栏必须使用相同的场景判定')
+  assert.match(layout, /if \(availablePaths\.value\.has\(path\)\) \{\s*lastPathByScene\[currentScene\] = path\s*return/)
+  assert.match(layout, /currentMenuItem\.value\?\.sceneViews\?\.\[scene\.value\]\?\.description/)
+  assert.doesNotMatch(layout, /'\/restaurant'/)
 })
 
 test('餐厅页面沿用本地组件与分区页签，不引入 Naive UI 或农场实时日志', () => {
@@ -78,12 +133,41 @@ test('餐厅页面沿用本地组件与分区页签，不引入 Naive UI 或农�
   assert.match(view, /import BaseButton from '@\/components\/ui\/BaseButton.vue'/)
   assert.match(view, /import EmptyState from '@\/components\/ui\/EmptyState.vue'/)
   assert.match(view, /import SegmentedTabs from '@\/components\/ui\/SegmentedTabs.vue'/)
-  assert.match(view, /<SegmentedTabs v-model="sectionModel"/)
-  assert.match(view, /section\.value = next/)
+  // 侧栏只给大分区，个人与活动下的细分仍用页内分段页签。
+  assert.match(view, /defineProps<\{ page: RestaurantPage \}>\(\)/)
+  assert.match(view, /<SegmentedTabs v-if="subTabs\.length > 1" v-model="sectionModel"/)
+  assert.match(view, /PAGE_SECTIONS: Record<RestaurantPage, RestaurantSection\[\]> = \{/)
+  assert.match(view, /personal: \['personal', 'decor', 'warehouse', 'work', 'myTasks'\]/)
+  assert.match(view, /activity: \['opening', 'battlePass'\]/)
+  assert.match(view, /\[currentAccountId\.value, section\.value\]/, '切换分区时须读取对应餐厅数据')
+  assert.doesNotMatch(view, /path: '\/restaurant/)
   assert.doesNotMatch(view, /naive-ui/)
   assert.doesNotMatch(view, /PageTabs|RunLogCard|<NButton|<NTab/)
-  for (const section of ['overview', 'personal', 'recipes', 'warehouse', 'mall', 'work', 'friends'])
+  for (const section of ['overview', 'personal', 'decor', 'recipes', 'warehouse', 'mall', 'work', 'friends', 'myTasks', 'opening', 'battlePass'])
     assert.match(view, new RegExp(`key: '${section}'`))
+  assert.match(view, /import RestaurantTaskPanel from '@\/components\/RestaurantTaskPanel\.vue'/)
+  assert.doesNotMatch(view, /RestaurantStrategyPanel/, '餐厅策略只在账号设置里配置')
+  assert.doesNotMatch(view, /key: 'settings'/)
+  assert.match(view, /template v-else-if="section === 'decor'"/)
+  assert.match(view, /template v-else-if="section === 'myTasks'"/)
+  assert.match(view, /decorTab === 'skin'/)
+  assert.match(view, /loadLiveCareer/)
+  assert.match(view, /loadLiveBag/)
+  assert.match(view, /openRenameDialog/)
+  assert.match(view, /useWarehouseItem/)
+  assert.match(view, /previewResign/)
+  assert.match(view, /trustCheckStart|startTrustCheck/)
+  assert.match(view, /api\.get\('\/api\/restaurant\/career'/)
+  assert.match(view, /api\.get\('\/api\/restaurant\/bag'/)
+  const overviewBlock = view.slice(view.indexOf('<!-- 概览 -->'), view.indexOf('<!-- 开业大吉 -->'))
+  assert.match(overviewBlock, /偷师进行中/)
+  assert.doesNotMatch(overviewBlock, /claimOpeningAll|claimBattlePassAll/, '开业大吉与爆单计划不应再堆在概览里')
+  assert.match(view, /template v-else-if="section === 'opening'"/)
+  assert.match(view, /template v-else-if="section === 'battlePass'"/)
+  assert.match(view, /class="slot-groups"/)
+  assert.match(view, /class="currency-list"/)
+  assert.match(view, /resolveRecipeSlotState/)
+  assert.match(view, /recipe\.cardState\.kind === 'proficiency'/)
   assert.match(view, /\/restaurant-assets\/dishes\//)
   assert.match(view, /restaurant\.reset\(String\(currentAccountId\.value \|\| ''\)\)/)
 })
@@ -103,19 +187,75 @@ test('餐厅后端协议、场景登录、只读接口白名单和路由接线�
   const commerceRoutes = read('core/src/controllers/admin/commerce-routes.ts')
   assert.match(commerceRoutes, /app\.get\('\/api\/restaurant'/)
   assert.match(commerceRoutes, /app\.post\('\/api\/restaurant\/:action'/)
+  assert.match(commerceRoutes, /app\.get\('\/api\/restaurant\/career'/)
+  assert.match(commerceRoutes, /app\.get\('\/api\/restaurant\/bag'/)
+  assert.match(commerceRoutes, /app\.get\('\/api\/restaurant\/tasks'/)
+  assert.match(commerceRoutes, /app\.post\('\/api\/restaurant\/run-automation'/)
 
   const workerApi = read('core/src/core/worker-api.ts')
   assert.match(workerApi, /'getRestaurantState'/)
   assert.match(workerApi, /case 'getRestaurantState'/)
   assert.match(workerApi, /case 'operateRestaurant'/)
+  assert.match(workerApi, /getRestaurantCareer/)
+  assert.match(workerApi, /getRestaurantBag/)
+  assert.match(workerApi, /getRestaurantTasks/)
+  assert.match(workerApi, /runRestaurantAutomation/)
 
   const provider = read('core/src/runtime/data-provider.ts')
   assert.match(provider, /getRestaurantState:/)
   assert.match(provider, /operateRestaurant:/)
+  assert.match(provider, /getRestaurantCareer:/)
+  assert.match(provider, /getRestaurantBag:/)
+  assert.match(provider, /getRestaurantTasks:/)
+  assert.match(provider, /runRestaurantAutomation:/)
 
   const workerManager = read('core/src/runtime/worker-manager.ts')
   assert.match(workerManager, /getRestaurantState: 45000/)
   assert.match(workerManager, /operateRestaurant: 45000/)
+  assert.match(workerManager, /getRestaurantCareer: 45000/)
+  assert.match(workerManager, /getRestaurantBag: 45000/)
+  assert.match(workerManager, /getRestaurantTasks: 45000/)
+  assert.match(workerManager, /runRestaurantAutomation: 120000/)
+
+  const automation = read('core/src/services/restaurant-automation.ts')
+  assert.match(automation, /startRestaurantTimer/)
+  assert.match(automation, /runRestaurantClaimPass/)
+  assert.match(automation, /scheduleRestaurantClaimPass/)
+
+  const rules = read('core/src/config/account-config-rules.ts')
+  assert.match(rules, /restaurant_auto_enabled: false/)
+  assert.match(rules, /restaurant_auto_buy_takeout_voucher/)
+  assert.match(rules, /restaurant_auto_buy_takeout_diamond/)
+
+  const taskPanel = read('web/src/components/RestaurantTaskPanel.vue')
+  assert.match(taskPanel, /\/api\/restaurant\/tasks/)
+  assert.match(taskPanel, /claimDailyReward/)
+  // 每日礼包、每日任务、成长任务在「个人 → 我的任务」同一页依次展示，不再分页签。
+  assert.doesNotMatch(taskPanel, /SegmentedTabs|tabOptions|tab === /)
+  assert.match(taskPanel, /<span>每日礼包<\/span>/)
+  for (const title of ['每日任务', '成长任务'])
+    assert.match(taskPanel, new RegExp(`title: '${title}'`))
+  assert.match(taskPanel, /\[\.\.\.dailyTasks\.value, \.\.\.growthTasks\.value, \.\.\.otherTasks\.value\]\.filter\(t => t\.canClaim\)/, '一键领取覆盖整页')
+  const overview = read('web/src/views/Restaurant.vue')
+  const overviewBlock = overview.slice(overview.indexOf('<!-- 概览 -->'), overview.indexOf('<!-- 开业大吉 -->'))
+  assert.doesNotMatch(overviewBlock, /成长任务|每日任务/, '概览不再重复展示任务列表')
+  assert.doesNotMatch(overview, /tasksGrowth|tasksDaily/)
+  const strategyPanel = read('web/src/components/settings/RestaurantStrategyPanel.vue')
+  assert.match(strategyPanel, /run-automation/)
+  const switchGroups = read('web/src/utils/restaurant-automation.ts')
+  assert.match(switchGroups, /restaurant_auto_study/)
+  assert.match(switchGroups, /restaurant_auto_mall_opening_share/)
+  // 面板只编辑账号设置传入的 automation，由卡片统一「保存并关闭」，不再自己读写配置，
+  // 否则两份副本互相覆盖：先存餐厅、再存别的卡片时会把餐厅开关写回旧值。
+  assert.match(strategyPanel, /defineModel<Record<string, any>>\(\{ required: true \}\)/)
+  assert.doesNotMatch(strategyPanel, /saveSettings|fetchSettings|useSettingStore/)
+  // 手工补货、清垃圾、领奖在餐厅页对应分区里，设置卡片只放自动化开关。
+  assert.doesNotMatch(strategyPanel, /manualAction/)
+
+  const feature = read('web/src/components/settings/AccountFeatureSettings.vue')
+  assert.match(feature, /restaurant: \{ title: '餐厅'/)
+  assert.match(feature, /<RestaurantStrategyPanel v-else-if="activeModule === 'restaurant'" v-model="automation\.automation" \/>/)
+  assert.match(feature, /key === 'restaurant'\)\s*return automation\.value\.automation\.restaurant_auto_enabled === true/)
 
   const network = read('core/src/utils/network.ts')
   assert.match(network, /globalSceneId === 3 \? scene\.restaurant_scene_ext_data/)
@@ -126,7 +266,7 @@ test('餐厅后端协议、场景登录、只读接口白名单和路由接线�
   assert.match(protoTs, /GetMallProfilesRequest/)
   assert.match(protoTs, /RestaurantActivityOperateRequest/)
 
-  for (const proto of ['restaurantpb.proto', 'corepb.proto', 'globalscenepb.proto', 'mallpb.proto', 'milk-tea.proto', 'activitypb.proto'])
+  for (const proto of ['restaurantpb.proto', 'corepb.proto', 'globalscenepb.proto', 'mallpb.proto', 'milk-tea.proto', 'activitypb.proto', 'careerpb.proto', 'taskpb.proto', 'visitpb.proto'])
     assert.ok(exists(`core/src/proto/${proto}`), `缺少协议文件 ${proto}`)
   assert.match(read('core/src/proto/restaurantpb.proto'), /message Restaurant \{/)
   assert.match(read('core/src/proto/restaurantpb.proto'), /message CreateRestaurantRequest/)
@@ -157,6 +297,20 @@ test('餐厅静态目录、样式和素材目录已随前端交付', () => {
   assert.match(tokens, /--glass-highlight: rgba\(255, 255, 255, 0\.65\)/)
 
   assert.ok(exists(ASSET_ROOT), '缺少餐厅素材目录')
+  assert.ok(exists('web/public/restaurant-assets/items/1004.png'), '缺少钻石货币图标')
+  assert.ok(exists('web/public/restaurant-assets/items/390001.png'))
+  assert.ok(exists('web/public/restaurant-assets/items/390004.png'))
+  for (const n of [1, 2, 3, 4, 5, 6])
+    assert.ok(exists(`web/public/restaurant-assets/avatars/npc-${n}.png`))
+  assert.ok(exists('web/public/restaurant-assets/avatars/'))
   assert.ok(fs.readdirSync(path.join(ROOT, ASSET_ROOT, 'dishes')).length > 0)
   assert.ok(exists(`${ASSET_ROOT}meta.json`))
+})
+test('餐厅生涯的热销菜品按小图网格排布，不会每道菜原图独占一行', () => {
+  const view = read('web/src/views/Restaurant.vue')
+  const style = view.slice(view.indexOf('<style scoped>'))
+  assert.match(view, /<div class="career-dish-grid">/)
+  assert.match(style, /\.career-dish-grid \{[^}]*display: grid;[^}]*grid-template-columns: repeat\(auto-fill, minmax\(/)
+  assert.match(style, /\.career-dish img \{[^}]*width: 40px;[^}]*height: 40px;[^}]*object-fit: contain;/)
+  assert.match(style, /\.career-dish__name \{[^}]*text-overflow: ellipsis;/, '长菜名截断，不撑高卡片')
 })

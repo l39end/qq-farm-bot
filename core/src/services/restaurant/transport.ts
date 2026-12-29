@@ -4,7 +4,7 @@ const network = require('../../utils/network');
 const { types } = require('../../utils/proto');
 const { runExclusiveAutomationTask } = require('../automation-lock');
 const { getAmbientSendContext, runWithSendContext } = require('../ranch/context');
-const { logWarn } = require('../../utils/utils');
+const { log, logWarn } = require('../../utils/utils');
 
 function error(code: string, message: string): Error {
     return Object.assign(new Error(message), { code });
@@ -12,6 +12,7 @@ function error(code: string, message: string): Error {
 
 const ROUTES: Record<string, [string, string, string, string]> = {
     create: ['restaurantpb.RestaurantService', 'CreateRestaurant', 'RestaurantCreateRestaurantRequest', 'RestaurantCreateRestaurantReply'],
+    rename: ['restaurantpb.RestaurantService', 'RenameRestaurant', 'RestaurantRenameRestaurantRequest', 'RestaurantRenameRestaurantReply'],
     get: ['restaurantpb.RestaurantService', 'GetRestaurant', 'RestaurantGetRestaurantRequest', 'RestaurantGetRestaurantReply'],
     recipeAll: ['restaurantpb.RestaurantRecipeService', 'GetAllRecipeProgress', 'RestaurantGetAllRecipeProgressRequest', 'RestaurantRecipeProgressOverview'],
     recipeViewed: ['restaurantpb.RestaurantRecipeService', 'MarkRecipeViewed', 'RestaurantMarkRecipeViewedRequest', 'RestaurantMarkRecipeViewedReply'],
@@ -27,6 +28,11 @@ const ROUTES: Record<string, [string, string, string, string]> = {
     candidates: ['restaurantpb.RestaurantStaffService', 'GetStaffCandidates', 'RestaurantGetStaffCandidatesRequest', 'RestaurantGetStaffCandidatesResponse'],
     records: ['restaurantpb.RestaurantStaffService', 'GetEmploymentRecords', 'RestaurantGetEmploymentRecordsRequest', 'RestaurantGetEmploymentRecordsResponse'],
     hire: ['restaurantpb.RestaurantStaffService', 'HireStaff', 'RestaurantHireStaffRequest', 'RestaurantHireStaffResponse'],
+    previewDismissStaff: ['restaurantpb.RestaurantStaffService', 'PreviewDismissStaff', 'RestaurantPreviewDismissStaffRequest', 'RestaurantPreviewDismissStaffResponse'],
+    dismissStaff: ['restaurantpb.RestaurantStaffService', 'DismissStaff', 'RestaurantDismissStaffRequest', 'RestaurantDismissStaffResponse'],
+    previewResignEmployment: ['restaurantpb.RestaurantStaffService', 'PreviewResignEmployment', 'RestaurantPreviewResignEmploymentRequest', 'RestaurantPreviewResignEmploymentResponse'],
+    resignEmployment: ['restaurantpb.RestaurantStaffService', 'ResignEmployment', 'RestaurantResignEmploymentRequest', 'RestaurantResignEmploymentResponse'],
+    claimWage: ['restaurantpb.RestaurantStaffService', 'ClaimWage', 'RestaurantClaimWageRequest', 'RestaurantClaimWageResponse'],
     decorRewards: ['restaurantpb.RestaurantBuildService', 'GetDecorLevelRewards', 'RestaurantGetDecorLevelRewardsRequest', 'RestaurantGetDecorLevelRewardsReply'],
     hostLearners: ['restaurantpb.RestaurantStudyService', 'GetHostLearners', 'RestaurantGetHostLearnersRequest', 'RestaurantGetHostLearnersReply'],
     studyCandidates: ['restaurantpb.RestaurantStudyService', 'GetStudyCandidates', 'RestaurantGetStudyCandidatesRequest', 'RestaurantGetStudyCandidatesReply'],
@@ -35,6 +41,10 @@ const ROUTES: Record<string, [string, string, string, string]> = {
     studyDispatches: ['restaurantpb.RestaurantStudyService', 'GetStudyDispatches', 'RestaurantGetStudyDispatchesRequest', 'RestaurantGetStudyDispatchesReply'],
     visitorView: ['restaurantpb.RestaurantService', 'GetRestaurantVisitorView', 'RestaurantGetRestaurantVisitorViewRequest', 'RestaurantGetRestaurantVisitorViewReply'],
     cleanTrash: ['restaurantpb.RestaurantSocialService', 'CleanTrash', 'RestaurantCleanTrashRequest', 'RestaurantCleanTrashReply'],
+    cleanSocialItems: ['restaurantpb.RestaurantSocialService', 'CleanSocialItems', 'RestaurantCleanSocialItemsRequest', 'RestaurantCleanSocialItemsReply'],
+    trustCheckStart: ['restaurantpb.RestaurantSocialService', 'TrustCheckStart', 'RestaurantTrustCheckStartRequest', 'RestaurantTrustCheckStartReply'],
+    trustCheckDecide: ['restaurantpb.RestaurantSocialService', 'TrustCheckDecide', 'RestaurantTrustCheckDecideRequest', 'RestaurantTrustCheckDecideReply'],
+    trustCheckMarkViewed: ['restaurantpb.RestaurantSocialService', 'TrustCheckMarkViewed', 'RestaurantTrustCheckMarkViewedRequest', 'RestaurantTrustCheckMarkViewedReply'],
     buildInventory: ['restaurantpb.RestaurantBuildService', 'GetBuildInventory', 'RestaurantGetBuildInventoryRequest', 'RestaurantGetBuildInventoryReply'],
     furnitureLimits: ['restaurantpb.RestaurantBuildService', 'GetFurnitureLimits', 'RestaurantGetFurnitureLimitsRequest', 'RestaurantGetFurnitureLimitsReply'],
     previewLayout: ['restaurantpb.RestaurantBuildService', 'PreviewSaveLayout', 'RestaurantPreviewSaveLayoutRequest', 'RestaurantPreviewSaveLayoutReply'],
@@ -43,11 +53,16 @@ const ROUTES: Record<string, [string, string, string, string]> = {
     claimTask: ['taskpb.TaskService', 'ClaimTaskReward', 'ClaimTaskRewardRequest', 'ClaimTaskRewardReply'],
     bag: ['itempb.ItemService', 'GetBag', 'RestaurantGetBagRequest', 'RestaurantGetBagReply'],
     bagTabs: ['itempb.ItemService', 'GetBagTab', 'RestaurantGetBagTabRequest', 'RestaurantGetBagTabReply'],
+    fullBag: ['itempb.ItemService', 'Bag', 'BagRequest', 'BagReply'],
+    useItem: ['itempb.ItemService', 'Use', 'UseRequest', 'UseReply'],
+    claimDailyReward: ['taskpb.TaskService', 'ClaimDailyReward', 'ClaimDailyRewardRequest', 'ClaimDailyRewardReply'],
     enterFriend: ['visitpb.VisitService', 'EnterScene', 'RestaurantEnterSceneRequest', 'RestaurantEnterSceneReply'],
     leaveFriend: ['visitpb.VisitService', 'LeaveScene', 'RestaurantLeaveSceneRequest', 'RestaurantLeaveSceneReply'],
     mallProfiles: ['mallpb.MallService', 'GetMallProfiles', 'GetMallProfilesRequest', 'GetMallProfilesReply'],
     mallList: ['mallpb.MallService', 'GetMallListBySlotType', 'GetMallListBySlotTypeRequest', 'GetMallListBySlotTypeResponse'],
     mallBuy: ['mallpb.MallService', 'Purchase', 'PurchaseRequest', 'PurchaseResponse'],
+    // ranchpb.ReportShareRequest 与官方 gamepb.sharepb.ReportShareRequest 线格式一致（share_id/params/channel/doc_id）。
+    reportShare: ['sharepb.ShareService', 'ReportShare', 'RanchReportShareRequest', 'RanchReportShareReply'],
     activityList: ['activitypb.ActivityService', 'List', 'ActivityListRequest', 'ActivityListReply'],
     activityOperate: ['activitypb.ActivityService', 'Operate', 'RestaurantActivityOperateRequest', 'ActivityOperateReply'],
 };
@@ -74,18 +89,28 @@ function isUnlocked(): boolean {
 }
 
 /** 餐厅是独立游戏场景（scene 3），所有餐厅协议都在该场景内串行执行，并在结束后恢复原场景。 */
-function inScene<T>(run: (scene: any) => Promise<T>): Promise<T> {
-    return runExclusiveAutomationTask('restaurant.scene', async () => {
+async function inScene<T>(run: (scene: any) => Promise<T>, query?: { deadline: number }): Promise<T> {
+    const queuedAt = Date.now();
+    let startedAt = 0;
+    let enteredAt = 0;
+    let finishedAt = 0;
+    let restored = true;
+    let success = false;
+    const execute = async () => {
+        startedAt = Date.now();
         const previous = Number(network.getUserState().globalSceneId) || 1;
         const socket = network.getWs();
         let result: any;
         try {
             const scene = previous === 3 ? null : await network.loginGameScene(3);
+            enteredAt = Date.now();
             result = await run(scene);
+            success = true;
             return result;
         } finally {
+            finishedAt = Date.now();
             if (previous !== 3 && network.getWs() === socket) {
-                let restored = false;
+                restored = false;
                 let lastError: any = null;
                 for (let attempt = 0; attempt < 2 && !restored; attempt++) {
                     try {
@@ -104,7 +129,26 @@ function inScene<T>(run: (scene: any) => Promise<T>): Promise<T> {
                 }
             }
         }
-    });
+    };
+    try {
+        return await runExclusiveAutomationTask('restaurant.scene', execute, query
+            ? { interactive: true, skipGap: true, deadline: query.deadline }
+            : {});
+    } finally {
+        if (query) {
+            const now = Date.now();
+            const queueMs = (startedAt || now) - queuedAt;
+            const enterMs = startedAt ? (enteredAt || finishedAt || now) - startedAt : 0;
+            const readMs = enteredAt ? (finishedAt || now) - enteredAt : 0;
+            const restoreMs = finishedAt ? now - finishedAt : 0;
+            const result = !startedAt ? 'queue_timeout' : !enteredAt ? 'enter_failed'
+                : !success ? 'read_failed' : !restored ? 'restore_failed' : 'success';
+            const write = result === 'success' ? log : logWarn;
+            write('餐厅', `读取餐厅 ${result}，排队 ${queueMs}ms，进入 ${enterMs}ms，读取 ${readMs}ms，恢复 ${restoreMs}ms`, {
+                module: 'restaurant', event: 'restaurant_read', result, queueMs, enterMs, readMs, restoreMs,
+            });
+        }
+    }
 }
 
 module.exports = { rpc, inScene, isUnlocked, error, ROUTES };
