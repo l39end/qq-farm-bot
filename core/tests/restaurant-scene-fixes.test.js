@@ -36,7 +36,6 @@ test('core/src/services/restaurant/state.ts 快照里的餐厅任务按餐厅场
     assert.deepEqual(taskInputs, [{ global_scene_id: 3 }]);
 });
 
-
 function mockRestaurantNetwork(t, gid = '1') {
     const networkId = require.resolve('../dist/utils/network');
     const saved = require.cache[networkId];
@@ -48,7 +47,7 @@ function mockRestaurantNetwork(t, gid = '1') {
     };
 }
 
-function mockRestaurantService(t, snapshot) {
+function mockRestaurantService(t, snapshot, operateRestaurant = async () => ({ completed: 1 })) {
     mockRestaurantNetwork(t);
     const serviceId = require.resolve('../dist/services/restaurant');
     const automationId = require.resolve('../dist/services/restaurant-automation');
@@ -65,7 +64,7 @@ function mockRestaurantService(t, snapshot) {
         exports: {
             isRestaurantUnlocked: () => true, inRestaurantScene: run => run(),
             getRestaurantState: async () => structuredClone(snapshot),
-            operateRestaurant: async (action, input) => { operations.push([action, input]); return { completed: 1 }; },
+            operateRestaurant: async (action, input) => { operations.push([action, input]); return operateRestaurant(action, input); },
         },
     };
     delete require.cache[automationId];
@@ -91,7 +90,44 @@ test('core/src/services/restaurant-automation.ts 自家垃圾在服务端不允�
     assert.deepEqual(allowed.operations, [['cleanTrash', { gid: '' }]]);
 });
 
-test('core/src/services/restaurant/actions.ts 爆单计划逐档都空领时记录服务端原始标记，便于核对可领判定', async (t) => {
+test('core/src/services/restaurant-automation.ts 动作上限触发整轮让路，不计为失败', async (t) => {
+    const round = require('../dist/services/restaurant/round');
+    const limited = mockRestaurantService(t, { exists: true, social: { trashes: [{ trashId: 1 }], canCleanTrash: true } }, async () => {
+        const error = Object.assign(new Error('已达到单轮动作上限'), { code: 'RESTAURANT_STOP' });
+        round.currentRound().reason = error.message;
+        throw error;
+    });
+    const result = await limited.automation.runRestaurantAutomation(ONLY_CLEAN_TRASH);
+    assert.equal(result.interrupted, '已达到单轮动作上限');
+    assert.equal(result.failed, 0);
+});
+
+test('core/src/services/restaurant/model.ts 未解锁的爆单计划奖励组不会被兜底判为可领', () => {
+    const model = require('../dist/services/restaurant/model');
+    const activity = model.mapBattlePassActivity({ activities: [{
+        activity: { activity_id: 12 },
+        growth_fund: {
+            unlocked: false,
+            groups: [{ group_id: 2, unlocked: false, tiers: [] }],
+            tiers: Array.from({ length: 8 }, (_, index) => ({
+                tier_id: index + 1, group_id: 2, state: 2, reached: true,
+                free_claimed: false, paid_claimed: false, claimable: false,
+            })),
+        },
+    }] });
+    assert.equal(activity.claimableCount, 0);
+    assert.ok(activity.tiers.every(tier => tier.reached && !tier.canClaim));
+
+    const unlocked = model.mapBattlePassActivity({ activities: [{
+        activity: { activity_id: 13 },
+        growth_fund: { groups: [{ group_id: 1, unlocked: true, tiers: [
+            { tier_id: 1, group_id: 1, state: 2, reached: true, claimable: false },
+        ] }] },
+    }] });
+    assert.equal(unlocked.claimableCount, 1, '已解锁奖励组继续兼容 state=2 兜底');
+});
+
+test('core/src/services/restaurant/actions.ts 未解锁的爆单计划档位不发送领取请求', async (t) => {
     const ids = ['transport', 'state', 'actions'].map(name => require.resolve(`../dist/services/restaurant/${name}`));
     const saved = ids.map(id => require.cache[id]);
     const utils = require('../dist/utils/utils');
@@ -113,11 +149,48 @@ test('core/src/services/restaurant/actions.ts 爆单计划逐档都空领时记�
             tiers: [{ tier_id: 3, group_id: 2, state: 2, reached: true, free_claimed: true, paid_claimed: false, claimable: false }],
         },
     }] };
+    const calls = [];
     const mock = (id, exports) => { require.cache[id] = { id, filename: id, loaded: true, exports }; };
     mock(ids[0], {
         inScene: async run => run(),
         error: (code, message) => Object.assign(new Error(message), { code }),
-        rpc: async (method) => (method === 'activityList' ? list : {}),
+        rpc: async (method) => { calls.push(method); return method === 'activityList' ? list : {}; },
+    });
+    mock(ids[1], { readSnapshot: async view => ({ view }) });
+    delete require.cache[ids[2]];
+    const { operate } = require(ids[2]);
+
+    await assert.rejects(operate('claimBattlePassAll', {}), /暂无可领取的爆单计划奖励/);
+    assert.deepEqual(calls, ['activityList']);
+    const empty = warnings.filter(w => w.meta.event === 'restaurant_battle_pass_empty_claim');
+    assert.equal(empty.length, 0);
+});
+
+test('core/src/services/restaurant/actions.ts 整组领取后服务端已清除可领状态时不逐档重试', async (t) => {
+    const ids = ['transport', 'state', 'actions'].map(name => require.resolve(`../dist/services/restaurant/${name}`));
+    const saved = ids.map(id => require.cache[id]);
+    t.after(() => ids.forEach((id, index) => {
+        if (saved[index]) require.cache[id] = saved[index];
+        else delete require.cache[id];
+    }));
+    const calls = [];
+    let reads = 0;
+    const activityList = () => ({ activities: [{
+        activity: { activity_id: 15 },
+        growth_fund: {
+            groups: [{ group_id: 1, unlocked: true, tiers: [] }],
+            tiers: [{ tier_id: 1, group_id: 1, state: reads++ === 0 ? 2 : 1, reached: reads === 1, claimable: false }],
+        },
+    }] });
+    const mock = (id, exports) => { require.cache[id] = { id, filename: id, loaded: true, exports }; };
+    mock(ids[0], {
+        inScene: async run => run(),
+        error: (code, message) => Object.assign(new Error(message), { code }),
+        rpc: async (method) => {
+            calls.push(method);
+            if (method === 'activityList') return activityList();
+            return {};
+        },
     });
     mock(ids[1], { readSnapshot: async view => ({ view }) });
     delete require.cache[ids[2]];
@@ -125,11 +198,92 @@ test('core/src/services/restaurant/actions.ts 爆单计划逐档都空领时记�
 
     const result = await operate('claimBattlePassAll', {});
     assert.equal(result.completed, 0);
+    assert.deepEqual(calls, ['activityList', 'activityOperate', 'activityList']);
+});
+
+test('core/src/services/restaurant/model.ts 未解锁付费爆单轨道不误判可领，且可领档空领时保留诊断标记', async (t) => {
+    const ids = ['transport', 'state', 'actions'].map(name => require.resolve(`../dist/services/restaurant/${name}`));
+    const saved = ids.map(id => require.cache[id]);
+    const utils = require('../dist/utils/utils');
+    const warnings = [];
+    utils.setLogHook((tag, msg, isWarn, meta) => { if (isWarn) warnings.push({ msg, meta }); });
+    t.after(() => {
+        utils.setLogHook(null);
+        ids.forEach((id, index) => {
+            if (saved[index]) require.cache[id] = saved[index];
+            else delete require.cache[id];
+        });
+    });
+    let currentList = { activities: [{
+        activity: { activity_id: 12, begin_time: 1, end_time: 2 },
+        growth_fund: {
+            unlocked: false,
+            level: 8,
+            groups: [{ group_id: 2, unlocked: false, tiers: [] }],
+            tiers: [{ tier_id: 3, group_id: 2, state: 2, reached: true, free_claimed: false, paid_claimed: false, claimable: false }],
+        },
+    }] };
+    const operateCalls = [];
+    const mock = (id, exports) => { require.cache[id] = { id, filename: id, loaded: true, exports }; };
+    mock(ids[0], {
+        inScene: async run => run(),
+        error: (code, message) => Object.assign(new Error(message), { code }),
+        rpc: async (method) => {
+            if (method === 'activityList') return currentList;
+            operateCalls.push(method);
+            return {};
+        },
+    });
+    mock(ids[1], { readSnapshot: async view => ({ view }) });
+    delete require.cache[ids[2]];
+    const { operate } = require(ids[2]);
+
+    await assert.rejects(() => operate('claimBattlePassAll', {}), { code: 'RESTAURANT_NOTHING_TO_CLAIM' });
+    assert.deepEqual(operateCalls, [], '未解锁付费轨道不应发出无效领取请求');
+
+    // 当服务端明确标记 claimable=true 却返回空奖励时，仍记录诊断日志。
+    currentList = { activities: [{
+        activity: { activity_id: 12, begin_time: 1, end_time: 2 },
+        growth_fund: {
+            unlocked: false,
+            level: 8,
+            groups: [{ group_id: 1, unlocked: true, tiers: [] }],
+            tiers: [{ tier_id: 3, group_id: 1, state: 2, reached: true, free_claimed: false, paid_claimed: false, claimable: true }],
+        },
+    }] };
+    const result = await operate('claimBattlePassAll', {});
+    assert.equal(result.completed, 0);
     const empty = warnings.filter(w => w.meta.event === 'restaurant_battle_pass_empty_claim');
     assert.equal(empty.length, 1);
     assert.equal(empty[0].meta.module, 'restaurant');
     assert.equal(empty[0].meta.fundUnlocked, false);
-    assert.deepEqual(empty[0].meta.tiers, [{ tierId: 3, groupId: 2, state: 2, claimable: false, reached: true, freeClaimed: true, paidClaimed: false, groupUnlocked: false }]);
+    assert.deepEqual(empty[0].meta.tiers, [{ tierId: 3, groupId: 1, state: 2, claimable: true, reached: true, freeClaimed: false, paidClaimed: false, groupUnlocked: true }]);
+});
+
+test('core/src/services/restaurant/state.ts getState 透传交互 deadline 给 inScene，后台无 deadline 时不误标为交互查询', async (t) => {
+    const queries = [];
+    const transportId = require.resolve('../dist/services/restaurant/transport');
+    const stateId = require.resolve('../dist/services/restaurant/state');
+    const saved = [transportId, stateId].map(id => require.cache[id]);
+    t.after(() => [transportId, stateId].forEach((id, index) => {
+        if (saved[index]) require.cache[id] = saved[index];
+        else delete require.cache[id];
+    }));
+    require.cache[transportId] = {
+        id: transportId,
+        filename: transportId,
+        loaded: true,
+        exports: {
+            inScene: async (read, query) => { queries.push(query); return read(); },
+            rpc: async (method) => (method === 'get' ? { restaurant: { profile: { name: '泉畔食坊' } } } : {}),
+            error: (code, message) => Object.assign(new Error(message), { code }),
+        },
+    };
+    delete require.cache[stateId];
+    const state = require(stateId);
+    await state.getState('overview', 123456);
+    await state.getState('overview');
+    assert.deepEqual(queries, [{ deadline: 123456 }, undefined]);
 });
 
 /** 同时替换餐厅服务与网络层，记录自动化发出的 rpc 与操作。 */
@@ -301,4 +455,170 @@ test('core/src/services/restaurant-automation.ts 放置互动道具遇到 100002
     await run.automation.runRestaurantAutomation(auto);
     assert.equal(placeCalls, 1, '参数错误不会因换好友或下一轮而好转');
     assert.equal(placeInputs[0].item.uid, '7788', '直接用快照里的背包 uid，不再让动作层重读背包');
+});
+
+test('core/src/services/restaurant/auto-social.ts 偷师遇到 1054101（等级不足）或 EnterScene 1000020（如 NPC 小果）时按跳过处理且不补发 LeaveScene', async (t) => {
+    const friends = [
+        { gid: '10001', name: '小果' },
+        { gid: '1002', name: '乔' },
+        { gid: '1003', name: '乙' },
+    ];
+    const entered = [];
+    const left = [];
+    const studied = [];
+    const cleaned = [];
+    const { runWithSendContext, getAmbientSendContext } = require('../dist/services/ranch/context');
+    const run = mockRestaurantAutomation(t, {
+        exists: true,
+        friends,
+        recipes: STUDY_RECIPES,
+        studyDispatches: [],
+    }, async (method, input) => {
+        if (method === 'enterFriend') {
+            entered.push(input.host_gid);
+            // 模拟真实 transport.rpc 的 onSent 在发包前即把 leave 置为 true
+            getAmbientSendContext()?.onSent('gamepb.visitpb.VisitService', 'EnterScene');
+            if (input.host_gid === '10001') {
+                throw Object.assign(new Error('gamepb.visitpb.VisitService.EnterScene 错误: code=1000020 请求参数错误'), { code: 1000020 });
+            }
+            return { global_scene_id: 3 };
+        }
+        if (method === 'leaveFriend') {
+            left.push(input.host_gid);
+            return { ok: true };
+        }
+        if (method === 'visitorView') {
+            return { restaurant: { social: { can_clean_trash: true, trashes: [{ trash_id: 1 }] } } };
+        }
+        if (method === 'cleanTrash') {
+            cleaned.push(input.host_gid);
+            return { cleaned_count: 1 };
+        }
+        if (method === 'studyCandidates') {
+            studied.push(input.host_gid);
+            if (input.host_gid === '1002') {
+                throw Object.assign(new Error('gamepb.restaurantpb.RestaurantStudyService.GetStudyCandidates 错误: code=1054101 偷师未开放（餐厅等级不足）'), { code: 1054101 });
+            }
+            return { candidates: [] };
+        }
+        return {};
+    });
+    const auto = {
+        restaurant_auto_enabled: true,
+        restaurant_auto_patrol: true,
+        restaurant_auto_mooch: true,
+        restaurant_auto_study: true,
+        restaurant_friend_gids: ['10001', '1002', '1003'],
+        restaurant_auto_mall_free: false,
+        restaurant_auto_mall_daily_welfare: false,
+        restaurant_auto_mall_opening_share: false,
+    };
+    const res = await runWithSendContext({ check: () => null, onSent: () => {} }, () => run.automation.runRestaurantAutomation(auto));
+    assert.equal(res.ok, true, '1054101 与 EnterScene 1000020 不应导致整轮失败或退避');
+    assert.deepEqual(run.errors, [], '不应写入错误日志');
+    assert.deepEqual(cleaned, ['1002', '1003'], '跳过 10001 后仍应继续巡查并清理其余好友');
+    assert.deepEqual(studied, ['1002', '1003'], '10001 进场被拒跳过，1002 偷师未开放跳过，继续检查 1003');
+    assert.equal(left.includes('10001'), false, 'EnterScene 明确返回 1000020 未入场，不能补发 LeaveScene');
+    assert.deepEqual(entered.filter(g => g === '10001').length, 2, '巡查与偷师均跳过 10001 而不中断');
+});
+
+test('core/src/services/restaurant/auto-social.ts EnterScene 明确返回未知服务端错误时不补发 LeaveScene，超时仍保守退场', async (t) => {
+    const { runWithSendContext, getAmbientSendContext } = require('../dist/services/ranch/context');
+    const friends = [{ gid: '1002', name: '乔' }];
+    const baseAuto = {
+        restaurant_auto_enabled: true,
+        restaurant_auto_patrol: true,
+        restaurant_friend_gids: ['1002'],
+        restaurant_auto_mall_free: false,
+        restaurant_auto_mall_daily_welfare: false,
+        restaurant_auto_mall_opening_share: false,
+    };
+
+    const serverErrLeft = [];
+    const serverErrRun = mockRestaurantAutomation(t, { exists: true, friends }, async (method, input) => {
+        if (method === 'enterFriend') {
+            getAmbientSendContext()?.onSent('gamepb.visitpb.VisitService', 'EnterScene');
+            throw Object.assign(new Error('gamepb.visitpb.VisitService.EnterScene 错误: code=1099999 服务异常'), { code: 1099999 });
+        }
+        if (method === 'leaveFriend') {
+            serverErrLeft.push(input.host_gid);
+            throw Object.assign(new Error('gamepb.visitpb.VisitService.LeaveScene 错误: code=1000020 请求参数错误'), { code: 1000020 });
+        }
+        return {};
+    });
+    const res1 = await runWithSendContext({ check: () => null, onSent: () => {} }, () => serverErrRun.automation.runRestaurantAutomation(baseAuto));
+    assert.equal(res1.ok, false);
+    assert.deepEqual(serverErrLeft, [], '明确业务错误码拒绝入场时不补发 LeaveScene');
+    assert.ok(serverErrRun.errors.some(e => e.includes('1099999')), '应保留原始服务端错误而不是被离场未确认掩盖');
+
+    const timeoutLeft = [];
+    const timeoutRun = mockRestaurantAutomation(t, { exists: true, friends }, async (method, input) => {
+        if (method === 'enterFriend') {
+            getAmbientSendContext()?.onSent('gamepb.visitpb.VisitService', 'EnterScene');
+            throw new Error('请求超时');
+        }
+        if (method === 'leaveFriend') {
+            timeoutLeft.push(input.host_gid);
+            return { ok: true };
+        }
+        return {};
+    });
+    const res2 = await runWithSendContext({ check: () => null, onSent: () => {} }, () => timeoutRun.automation.runRestaurantAutomation(baseAuto));
+    assert.equal(res2.ok, false);
+    assert.deepEqual(timeoutLeft, ['1002'], '无错误码超时场景入场状态不明，仍须保守补发 LeaveScene');
+});
+
+test('core/src/services/restaurant/actions.ts 手动派遣偷师先进入好友餐厅，结束后务必离场', async (t) => {
+    const seq = [];
+    const { operate } = mockRestaurantActions(t, async (method, input) => {
+        seq.push([method, input]);
+        if (method === 'dispatchStudy') {
+            return {
+                dispatch_id: '91',
+                preview: { plan_study_sec: 1800, max_tuition: { id: 1034, count: 1500 } },
+            };
+        }
+        return {};
+    });
+    await operate('dispatchStudy', { gid: '1035529339', recipeId: 1903014 });
+    assert.deepEqual(seq, [
+        ['enterFriend', { host_gid: '1035529339', global_scene_id: 3, reason: 2 }],
+        ['dispatchStudy', { host_gid: '1035529339', dish_id: 1903014 }],
+        ['leaveFriend', { host_gid: '1035529339', global_scene_id: 3 }],
+    ]);
+});
+
+test('core/src/services/restaurant/auto-social.ts 自身 recipes 全已掌握时仍可偷师其他菜系未收录菜谱', async (t) => {
+    const dispatched = [];
+    const run = mockRestaurantAutomation(t, {
+        exists: true,
+        info: { level: 29 },
+        friends: [{ gid: '1001', name: '阿伟' }],
+        // 自身 recipeAll 里只有已掌握菜谱，不包含外菜系未学过的 1903014
+        recipes: [{ recipeId: 1905007, notMastered: false, mastered: true, levelLocked: false }],
+        studyDispatches: [],
+        bag: { bagType: 3, allItems: [{ itemId: 1034, count: 50000, realCount: 50000 }] },
+    }, studyRpc((method, input) => {
+        if (method === 'studyCandidates') {
+            return {
+                candidates: [
+                    // 已掌握的不应被选中
+                    { dish_id: 1905007, total_proficiency: 3, proficiency_cap: 4, preview: { plan_study_sec: 1200, expected_proficiency: 1, max_tuition: { id: 1034, count: 300 } } },
+                    // 未收录的外菜系新菜应被选中
+                    { dish_id: 1903014, total_proficiency: 0, proficiency_cap: 5, preview: { plan_study_sec: 1800, expected_proficiency: 5, max_tuition: { id: 1034, count: 1500 } } },
+                ],
+            };
+        }
+        if (method === 'dispatchStudy') {
+            dispatched.push(input);
+            return { dispatch_id: '92', preview: { max_tuition: { id: 1034, count: 1500 } } };
+        }
+        return {};
+    }));
+    await run.automation.runRestaurantAutomation({
+        ...ONLY_STUDY,
+        restaurant_friend_gids: ['1001'],
+        restaurant_study_limit: 2000,
+    });
+    assert.deepEqual(dispatched, [{ host_gid: '1001', dish_id: 1903014 }]);
 });
