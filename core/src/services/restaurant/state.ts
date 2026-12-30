@@ -1,5 +1,6 @@
 export {};
 
+const { currentRound, stopOnGatewayYield } = require('./round');
 const { rpc, inScene } = require('./transport');
 const model = require('./model');
 const { getRestaurantCareerInfo } = require('../career');
@@ -10,6 +11,7 @@ async function optional(label: string, run: () => Promise<any>): Promise<{ ok: b
     try {
         return { ok: true, data: await run() };
     } catch (cause: any) {
+        if (currentRound() && stopOnGatewayYield(cause)) throw cause;
         logWarn('餐厅', `${label}读取失败：${cause?.message || cause}`, { module: 'restaurant', event: 'restaurant_read_failed', result: 'error' });
         return { ok: false, error: String(cause?.message || cause || '读取失败') };
     }
@@ -139,7 +141,7 @@ async function readSnapshot(view: string = 'overview'): Promise<any> {
                 role: model.num(q.job),
                 roleName: model.roleName(q.job),
                 count: model.num(q.count),
-                max: model.num(q.max) || model.num(q.count),
+                max: model.num(q.max),
                 field3: model.num(q.max),
             })),
             selfJob: selfEmployment,
@@ -178,7 +180,23 @@ async function readSnapshot(view: string = 'overview'): Promise<any> {
     return state;
 }
 
+async function ensureFriendsCached(): Promise<void> {
+    try {
+        const friendSvc = require('../friend');
+        const cached = typeof friendSvc.getFriendsListCacheOnly === 'function'
+            ? friendSvc.getFriendsListCacheOnly()
+            : [];
+        if (Array.isArray(cached) && cached.length > 0) return;
+        if (typeof friendSvc.getFriendsList === 'function') {
+            await friendSvc.getFriendsList(false);
+        }
+    } catch {
+        // 好友列表预热失败不阻断餐厅快照读取
+    }
+}
+
 async function getState(view: string = 'overview', deadline?: number): Promise<any> {
+    await ensureFriendsCached();
     return inScene(() => readSnapshot(view), Number.isFinite(deadline) ? { deadline: Number(deadline) } : undefined);
 }
 

@@ -4,6 +4,7 @@ import api from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
+import { useFriendStore } from '@/stores/friend'
 
 const props = defineProps<{ accountId: string, disabled?: boolean }>()
 const automation = defineModel<Record<string, any>>({ required: true })
@@ -26,6 +27,39 @@ function ids(values: unknown): string[] {
 
 const blocked = computed(() => ids(automation.value.restaurant_friend_blacklist))
 const allowed = computed(() => ids(automation.value.restaurant_friend_gids).filter(id => !blocked.value.includes(id)))
+const decorGiftGids = computed(() => ids(automation.value.restaurant_decor_gift_gids).filter(id => !blocked.value.includes(id)))
+const decorGiftOptions = computed(() => {
+  const options = new Map(labels.value)
+  for (const id of decorGiftGids.value) {
+    if (!options.has(id))
+      options.set(id, `GID ${id}`)
+  }
+  return Array.from(options, ([value, label]) => ({
+    value,
+    label,
+    disabled: blocked.value.includes(value) || (decorGiftGids.value.length >= limit && !decorGiftGids.value.includes(value)),
+  }))
+})
+
+function updateDecorGift(values: string[]) {
+  if (props.disabled)
+    return
+  const next = ids(values).filter(id => !blocked.value.includes(id)).slice(0, limit)
+  automation.value = { ...automation.value, restaurant_decor_gift_gids: next }
+}
+
+function toggleDecorGift(value: string, checked: boolean) {
+  updateDecorGift(checked ? [...decorGiftGids.value, value] : decorGiftGids.value.filter(id => id !== value))
+}
+
+function addDecorGiftFromInput(event: Event) {
+  const input = event.target as HTMLInputElement
+  const id = input.value.trim()
+  if (validId(id) && !blocked.value.includes(id) && decorGiftGids.value.length < limit) {
+    updateDecorGift([...decorGiftGids.value, id])
+    input.value = ''
+  }
+}
 const lists = computed(() => [
   { title: '白名单', blacklist: false, values: allowed.value },
   { title: '黑名单', blacklist: true, values: blocked.value },
@@ -89,6 +123,33 @@ function createOption(text: string, blacklist: boolean) {
   }
 }
 
+const friendStore = useFriendStore()
+
+function buildFriendLabels(rows: any[], partial = false) {
+  const choices = new Map<string, string>()
+  // Preserve labels for saved IDs, not stale unselected candidates, on a partial refresh.
+  if (partial) {
+    for (const gid of [...allowed.value, ...blocked.value, ...decorGiftGids.value]) {
+      const previous = labels.value.get(gid)
+      if (previous)
+        choices.set(gid, previous)
+    }
+  }
+  for (const row of rows) {
+    const gid = String(row?.gid ?? '')
+    if (validId(gid) && (typeof row.gid === 'string' || Number.isSafeInteger(row.gid)))
+      choices.set(gid, row.name ? `${row.name} · ${gid}` : `GID ${gid}`)
+  }
+  return choices
+}
+
+function seedFromStore(accountId: string) {
+  if (!accountId || friendStore.friendsAccountId !== accountId || !Array.isArray(friendStore.friends) || !friendStore.friends.length)
+    return false
+  labels.value = buildFriendLabels(friendStore.friends)
+  return labels.value.size > 0
+}
+
 function clearCache() {
   controller?.abort()
   labels.value = new Map()
@@ -97,7 +158,13 @@ function clearCache() {
   hint.value = ''
 }
 
-watch(() => props.accountId, clearCache)
+watch(() => props.accountId, (accountId) => {
+  clearCache()
+  if (!accountId)
+    return
+  seedFromStore(accountId)
+  void loadCache()
+}, { immediate: true })
 onBeforeUnmount(() => controller?.abort())
 
 async function loadCache() {
@@ -117,25 +184,34 @@ async function loadCache() {
       return
     if (!data?.ok || !Array.isArray(data.data))
       throw new Error('cache')
-    const choices = new Map<string, string>()
-    // Preserve labels for saved IDs, not stale unselected candidates, on a partial refresh.
-    if (data.partial) {
-      for (const gid of [...allowed.value, ...blocked.value]) {
-        const previous = labels.value.get(gid)
-        if (previous)
-          choices.set(gid, previous)
+    let rows = data.data
+    let partial = !!data.partial
+    // 冷启动尚未进入农场「好友」页时缓存可能为空，回退到 /api/friends 主动拉取一次避免全员显示数字 GID。
+    if (rows.length === 0) {
+      try {
+        const live = await api.get('/api/friends', {
+          headers: { 'x-account-id': accountId },
+          signal: request.signal,
+          skipErrorToast: true,
+        } as any)
+        if (request.signal.aborted || props.accountId !== accountId)
+          return
+        if (live.data?.ok && Array.isArray(live.data.data) && live.data.data.length > 0) {
+          rows = live.data.data
+          partial = false
+        }
+      }
+      catch {
+        // 账号未连接或拉取失败时保留空缓存提示，不打断手动输入 GID
       }
     }
-    for (const row of data.data) {
-      const gid = String(row?.gid ?? '')
-      if (validId(gid) && (typeof row.gid === 'string' || Number.isSafeInteger(row.gid)))
-        choices.set(gid, row.name ? `${row.name} · ${gid}` : `GID ${gid}`)
-    }
-    labels.value = choices
+    const choices = buildFriendLabels(rows, partial)
+    if (choices.size > 0 || !seedFromStore(accountId))
+      labels.value = choices
     loaded = true
-    hint.value = data.partial
+    hint.value = partial
       ? '目前只读到部分好友，已保留当前名单。'
-      : choices.size ? '' : '暂无好友缓存，可手动添加 GID，或在农场「好友」页刷新后再读取。'
+      : labels.value.size ? '' : '暂无好友缓存，可手动添加 GID，或在农场「好友」页刷新后再读取。'
   }
   catch {
     if (!request.signal.aborted)
@@ -231,6 +307,43 @@ function onToggle(event: Event) {
           </BaseButton>
         </li>
       </ol>
+    </details>
+    <details :key="`decor-gift-${accountId}`" class="mt-3" @toggle="onToggle">
+      <summary class="cursor-pointer font-medium">
+        餐厅送花目标好友 · 已选 {{ decorGiftGids.length }} 人
+      </summary>
+      <div class="my-2 flex flex-wrap items-center justify-between gap-2">
+        <span class="text-xs text-gray-500 dark:text-gray-400">仅当开启「自动将餐厅鲜花送给指定好友」时生效；目标为空、每周亲密度已满或非密友无法加亲密时不送花。</span>
+        <BaseButton variant="ghost" size="sm" :disabled="disabled || !accountId" :loading="loading" @click="loadCache">
+          <span class="i-carbon-renew mr-1" />重读好友缓存
+        </BaseButton>
+      </div>
+      <div class="visit-picker">
+        <input
+          type="search"
+          class="visit-hour mb-2 w-full"
+          placeholder="按 Enter 输入好友 GID 添加送花目标"
+          :disabled="disabled"
+          @keydown.enter.prevent="addDecorGiftFromInput($event)"
+        >
+        <div class="visit-options">
+          <label
+            v-for="opt in decorGiftOptions"
+            :key="opt.value"
+            class="visit-option"
+            :class="{ 'visit-option--disabled': opt.disabled }"
+          >
+            <input
+              type="checkbox"
+              :checked="decorGiftGids.includes(String(opt.value))"
+              :disabled="disabled || (opt.disabled && !decorGiftGids.includes(String(opt.value)))"
+              @change="toggleDecorGift(String(opt.value), ($event.target as HTMLInputElement).checked)"
+            >
+            <span>{{ opt.label }}</span>
+          </label>
+          <span v-if="!decorGiftOptions.length" class="text-xs text-gray-500">暂无好友选项</span>
+        </div>
+      </div>
     </details>
   </div>
 </template>

@@ -1,4 +1,4 @@
-import { checkpoint, currentRound, guard } from './round';
+import { checkpoint, currentRound, guard, stopOnGatewayYield } from './round';
 
 const protobuf = require('protobufjs');
 const network = require('../../utils/network');
@@ -464,10 +464,26 @@ async function rpc(route: string, input: any = {}, writing = false): Promise<any
     if (!requestType || !replyType) throw error('RESTAURANT_PROTO_MISSING', `餐厅协议类型缺失：${method}`);
     const body = requestType.encode(requestType.fromObject(input)).finish();
     const context = getAmbientSendContext();
-    const reply = await network.sendMsgAsync(`gamepb.${service}`, method, body, {
-        beforeSend: () => cleanup ? null : (round && guard(count)) || context?.check(`gamepb.${service}`, method) || null,
-        onSent: () => { if (round && count) round.writes++; if (writing) context?.onSent(`gamepb.${service}`, method); },
-    });
+    let sent = false;
+    let reply;
+    try {
+        reply = await network.sendMsgAsync(`gamepb.${service}`, method, body, {
+            beforeSend: () => cleanup ? null : (round && guard(count)) || context?.check(`gamepb.${service}`, method) || null,
+            onSent: () => {
+                sent = true;
+                if (round && count) round.writes++;
+                if (writing) context?.onSent(`gamepb.${service}`, method);
+            },
+        });
+    } catch (cause: any) {
+        // 内层的兼容回退和批量循环也必须停止；已发出的写请求不能视为未发送。
+        if (round && !cleanup) {
+            if (writing && sent && cause?.name !== 'GatewayError') {
+                if (cause instanceof Error) Object.assign(cause, { outcomeUnknown: true });
+            } else stopOnGatewayYield(cause);
+        }
+        throw cause;
+    }
     try {
         return replyType.decode(reply.body);
     } catch (decodeErr: any) {
@@ -545,8 +561,15 @@ async function inScene<T>(run: (scene: any) => Promise<T>, query?: { deadline: n
             const restoreMs = finishedAt ? now - finishedAt : 0;
             const result = !startedAt ? 'queue_timeout' : !enteredAt ? 'enter_failed'
                 : !success ? 'read_failed' : !restored ? 'restore_failed' : 'success';
+            const resultLabel: Record<string, string> = {
+                success: '成功',
+                queue_timeout: '排队超时',
+                enter_failed: '进入失败',
+                read_failed: '读取失败',
+                restore_failed: '恢复失败',
+            };
             const write = result === 'success' ? log : logWarn;
-            write('餐厅', `读取餐厅 ${result}，排队 ${queueMs}ms，进入 ${enterMs}ms，读取 ${readMs}ms，恢复 ${restoreMs}ms`, {
+            write('餐厅', `读取餐厅${resultLabel[result] || result}，排队 ${queueMs}ms，进入 ${enterMs}ms，读取 ${readMs}ms，恢复 ${restoreMs}ms`, {
                 module: 'restaurant', event: 'restaurant_read', result, queueMs, enterMs, readMs, restoreMs,
             });
         }

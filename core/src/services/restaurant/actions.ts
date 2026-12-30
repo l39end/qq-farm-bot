@@ -1,6 +1,7 @@
 export {};
 
 const { rpc, inScene, error } = require('./transport');
+const { currentRound, stopOnGatewayYield } = require('./round');
 const { readSnapshot } = require('./state');
 const model = require('./model');
 const { log, logWarn } = require('../../utils/utils');
@@ -387,13 +388,25 @@ async function operate(action: string, input: any = {}): Promise<any> {
         case 'hire': {
             const staffAuto = require('./auto-staff');
             const policy = payload[staffAuto.AUTO_STAFF];
-            const staffCfgId = intValue(payload.staffCfgId ?? payload.staff_cfg_id ?? payload.cfgId ?? payload.cfg_id, '员工编号', 1);
+            const source = intValue(payload.source ?? 1, '候选来源', 1, 3);
             const optionId = intValue(payload.optionId ?? payload.option_id ?? payload.tierId ?? payload.tier_id ?? 1, '雇佣档位', 1, 99);
             const role = intValue(payload.role ?? payload.job ?? 2, '职位', 1, 3);
-            const source = intValue(payload.source ?? 1, '候选来源', 1, 3);
-            const target: any = { source, tier_id: optionId, job: role, cfg_id: staffCfgId };
-            const targetId = Number(payload.targetId ?? payload.target_id ?? payload.gid ?? 0);
-            if (Number.isSafeInteger(targetId) && targetId > 0) target.target_id = targetId;
+            const rawCfgId = payload.staffCfgId ?? payload.staff_cfg_id ?? payload.cfgId ?? payload.cfg_id;
+            const targetId = staffAuto.employmentId(payload.targetId ?? payload.target_id ?? payload.gid);
+            const target: any = { source, tier_id: optionId, job: role };
+            let staffCfgId = 0;
+            if (source === 1) {
+                staffCfgId = intValue(rawCfgId, '员工编号', 1);
+                target.cfg_id = staffCfgId;
+            } else {
+                if (!targetId) throw error('RESTAURANT_INVALID_INPUT', '好友 GID 无效');
+                target.target_id = targetId;
+                const parsedCfg = Number(rawCfgId ?? 0);
+                if (Number.isSafeInteger(parsedCfg) && parsedCfg > 0) {
+                    staffCfgId = parsedCfg;
+                    target.cfg_id = staffCfgId;
+                }
+            }
             if (policy) await staffAuto.verifyOffer(target, policy, rpc);
             const reply = await rpc('hire', { targets: [target] }, true);
             if (policy) staffAuto.confirmHire(target, reply, policy);
@@ -405,7 +418,7 @@ async function operate(action: string, input: any = {}): Promise<any> {
             const result = (reply.results || [])[0];
             if (result && model.num(result.code) > 0) throw error('RESTAURANT_HIRE_FAILED', `雇佣失败（错误码 ${model.num(result.code)}）`);
             const staff = result?.staff;
-            const name = model.str(staff?.profile?.name) || `员工 ${staffCfgId}`;
+            const name = model.str(staff?.profile?.name) || (staffCfgId > 0 ? `员工 ${staffCfgId}` : `好友 ${targetId}`);
             notice = `已雇佣 ${name}（${model.roleName(role)}）${costs.length ? `，消耗 ${costText(costs)}` : ''}`;
             event = 'restaurant_hire';
             completed = 1;
@@ -508,6 +521,7 @@ async function operate(action: string, input: any = {}): Promise<any> {
             const cost = reply.preview?.max_tuition ? model.mapItemChanges([reply.preview.max_tuition])[0] : null;
             if (cost) costs = [cost];
             const sec = model.num(reply.preview?.plan_study_sec);
+            try { require('../restaurant-automation').notifyStudyDispatched?.(sec); } catch { /* 调度通知不影响已完成的手动派遣 */ }
             notice = `已开始偷师 ${model.dishName(recipeId)}${sec ? `（约 ${Math.ceil(sec / 60)} 分钟）` : ''}${cost ? `，预计消耗 ${cost.name} ×${cost.amount}` : ''}`;
             event = 'restaurant_study_dispatch';
             completed = 1;
@@ -523,6 +537,7 @@ async function operate(action: string, input: any = {}): Promise<any> {
             const gain = reply.gain_result || {};
             const gained = model.num(gain.gained_proficiency);
             const total = model.num(gain.total_proficiency);
+            try { require('../restaurant-automation').notifyStudyRecalled?.(); } catch { /* 调度通知不影响已完成的手动召回 */ }
             notice = `已召回偷师任务 #${dispatchId}${gained ? `，获得熟练度 +${gained}（当前 ${total}）` : ''}${gain.proficiency_full ? '，熟练度已满' : ''}`;
             event = 'restaurant_study_recall';
             completed = 1;
@@ -581,7 +596,8 @@ async function operate(action: string, input: any = {}): Promise<any> {
                 let reply: any;
                 try {
                     reply = await rpc('mallList', { slot_type: slotType, is_manual_open: true, global_scene_id: 3 });
-                } catch {
+                } catch (cause) {
+                    if (currentRound() && stopOnGatewayYield(cause)) throw cause;
                     continue;
                 }
                 const list = model.mapMallList(reply, slotType);
@@ -663,7 +679,8 @@ async function operate(action: string, input: any = {}): Promise<any> {
                     const awardRaw = target.kind === 'task' ? reply?.task_claim?.awards : reply?.task_tier_claim?.awards;
                     rewards.push(...model.mapItemChanges(awardRaw || []));
                     claimed += 1;
-                } catch (err) {
+                } catch (err: any) {
+                    if (err?.outcomeUnknown || (currentRound() && stopOnGatewayYield(err))) throw err;
                     lastError = err;
                     if (targets.length === 1) throw err;
                 }
@@ -715,7 +732,8 @@ async function operate(action: string, input: any = {}): Promise<any> {
                     operate_type: 76,
                 }, true);
                 claimed += countClaimed(reply);
-            } catch (err) {
+            } catch (err: any) {
+                if (err?.outcomeUnknown || (currentRound() && stopOnGatewayYield(err))) throw err;
                 lastError = err;
             }
             let remainingClaimable: any[] = before;
@@ -727,7 +745,8 @@ async function operate(action: string, input: any = {}): Promise<any> {
                     remainingClaimable = fresh && fresh.activityId === battlePass.activityId
                         ? (fresh.tiers || []).filter((tier: any) => tier.canClaim)
                         : [];
-                } catch (err) {
+                } catch (err: any) {
+                    if (err?.outcomeUnknown || (currentRound() && stopOnGatewayYield(err))) throw err;
                     lastError = err;
                     remainingClaimable = [];
                 }
@@ -747,7 +766,8 @@ async function operate(action: string, input: any = {}): Promise<any> {
                             }, true);
                             const confirmed = countClaimed(reply);
                             if (confirmed) claimed += Math.max(1, confirmed);
-                        } catch (err) {
+                        } catch (err: any) {
+                            if (err?.outcomeUnknown || (currentRound() && stopOnGatewayYield(err))) throw err;
                             lastError = err;
                         }
                     }
@@ -855,6 +875,8 @@ async function operate(action: string, input: any = {}): Promise<any> {
                 const decorConfigId = RESTAURANT_DECOR_USE_CONFIG[itemId];
                 const { getUserState } = require('../../utils/network');
                 const selfGid = String(getUserState()?.gid || '');
+                const targetHostGid = target.host_gid || selfGid;
+                const isFriendHost = Boolean(target.host_gid && target.host_gid !== selfGid);
                 // 摆花需要背包条目的 uid，否则报 1000020 请求参数错误。
                 if (!useInput.item.uid) {
                     const bagReply = await rpc('bag', { global_scene_id: 3 });
@@ -864,25 +886,44 @@ async function operate(action: string, input: any = {}): Promise<any> {
                         useInput.item.uid = String(stack.uid).trim();
                 }
                 const decorUid = useInput.item.uid;
-                const decorCandidates = [
-                    decorUid ? { item: { id: itemId, uid: decorUid, count }, target: { host_gid: selfGid, use_config_id: decorConfigId } } : null,
-                    decorUid ? { item: { id: itemId, uid: decorUid, count }, target: { use_config_id: decorConfigId } } : null,
-                    { item: { id: itemId, count }, target: { host_gid: selfGid, use_config_id: decorConfigId } },
-                    { item: { id: itemId, count }, target: { use_config_id: decorConfigId } },
-                ].filter(Boolean) as any[];
-                let decorError: any = null;
-                for (const candidate of decorCandidates) {
-                    try {
-                        reply = await rpc('useItem', candidate, true);
-                        break;
-                    } catch (cause: any) {
-                        decorError = cause;
-                        const msg = String(cause?.message || cause || '');
-                        // 只有「参数错误」这类可纠正的错误才继续换组合，其它错误直接抛。
-                        if (!msg.includes('1000020') && !msg.includes('1020001')) throw cause;
+                // 送花给好友时绝不能退回省略 host_gid 的请求，避免误摆到自家餐厅；并且需先进入对方餐厅再离场。
+                const decorCandidates = isFriendHost
+                    ? [
+                        decorUid ? { item: { id: itemId, uid: decorUid, count }, target: { host_gid: targetHostGid, use_config_id: decorConfigId } } : null,
+                        { item: { id: itemId, count }, target: { host_gid: targetHostGid, use_config_id: decorConfigId } },
+                    ].filter(Boolean) as any[]
+                    : [
+                        decorUid ? { item: { id: itemId, uid: decorUid, count }, target: { host_gid: selfGid, use_config_id: decorConfigId } } : null,
+                        decorUid ? { item: { id: itemId, uid: decorUid, count }, target: { use_config_id: decorConfigId } } : null,
+                        { item: { id: itemId, count }, target: { host_gid: selfGid, use_config_id: decorConfigId } },
+                        { item: { id: itemId, count }, target: { use_config_id: decorConfigId } },
+                    ].filter(Boolean) as any[];
+                const sendDecorUse = async () => {
+                    let decorError: any = null;
+                    for (const candidate of decorCandidates) {
+                        try {
+                            reply = await rpc('useItem', candidate, true);
+                            break;
+                        } catch (cause: any) {
+                            decorError = cause;
+                            const msg = String(cause?.message || cause || '');
+                            // 只有「参数错误」这类可纠正的错误才继续换组合，其它错误直接抛。
+                            if (!msg.includes('1000020') && !msg.includes('1020001')) throw cause;
+                        }
                     }
+                    if (!reply) throw decorError;
+                };
+                if (isFriendHost) {
+                    const sceneHost = { host_gid: targetHostGid, global_scene_id: 3 };
+                    await rpc('enterFriend', { ...sceneHost, reason: 2 }, true);
+                    try {
+                        await sendDecorUse();
+                    } finally {
+                        try { await rpc('leaveFriend', sceneHost, true); } catch { /* 场景恢复失败不影响已完成的送花结果 */ }
+                    }
+                } else {
+                    await sendDecorUse();
                 }
-                if (!reply) throw decorError;
             } else {
                 reply = await rpc('useItem', useInput, true);
             }
@@ -899,7 +940,8 @@ async function operate(action: string, input: any = {}): Promise<any> {
             rewards = mergeRewards(model.mapItemChanges(reply?.items || []));
             completed = Math.max(used, count);
             if (placedSocialItems.length) {
-                notice = `已在餐厅摆放${model.itemName(itemId)} ×${placedSocialItems.length}`;
+                const hostPrefix = target.host_gid ? `好友 ${target.host_gid} ` : '';
+                notice = `已在${hostPrefix}餐厅摆放${model.itemName(itemId)} ×${placedSocialItems.length}`;
             } else {
                 notice = `已使用${model.itemName(itemId)} ×${completed}${rewards.length ? `，获得 ${rewards.map((r: any) => `${r.name} ×${r.amount}`).join('、')}` : ''}`;
             }
@@ -911,12 +953,13 @@ async function operate(action: string, input: any = {}): Promise<any> {
         }
 
         let snapshot: any = null;
-        let refreshRequired = false;
-        try {
-            snapshot = await readSnapshot(String(payload.view || 'overview'));
-        } catch {
-            refreshRequired = true;
+        // 自动化只消费动作回执。单步成功后不再逐次加载整套界面快照。
+        if (!currentRound()) {
+            try {
+                snapshot = await readSnapshot(String(payload.view || 'overview'));
+            } catch { /* 手动动作已确认，页面可另行刷新。 */ }
         }
+        const refreshRequired = !snapshot;
         // 一键领取无可领奖励时不写 info 日志，避免通知驱动的轻量轮次刷屏。
         if (event && !(action === 'claimBattlePassAll' && completed === 0)) logEvent(event, notice);
         return {

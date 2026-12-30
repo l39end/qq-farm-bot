@@ -161,6 +161,15 @@ test('餐厅页面沿用本地组件与分区页签，不引入 Naive UI 或农�
   assert.match(view, /api\.get\('\/api\/restaurant\/bag'/)
   const overviewBlock = view.slice(view.indexOf('<!-- 概览 -->'), view.indexOf('<!-- 开业大吉 -->'))
   assert.match(overviewBlock, /偷师进行中/)
+  assert.match(overviewBlock, /已积累熟练度 \{\{ d\.pendingMastery \}\}/, '进行中的偷师应展示待结算的累计熟练度')
+  assert.match(view, /\[1, 2\]\.includes\(Number\(d\.status\)\)/, '已完成待召回的偷师仍占用偷师位，必须继续展示')
+  assert.match(view, /function dispatchStatusText[\s\S]*?return '已完成，待召回'/, '待召回状态应明确展示，不能显示成没有偷师')
+  assert.equal(
+    (view.match(/已积累熟练度 \{\{ d\.pendingMastery \}\}\/{{ d\.targetMastery }}/g) || []).length,
+    2,
+    '概览与菜谱页的偷师横幅都应展示待结算的累计熟练度',
+  )
+  assert.doesNotMatch(view, /已获得熟练度 \{\{ d\.gainedMastery \}\}/, 'gained_proficiency 在召回结算前恒为 0，不能作为进行中进度')
   assert.doesNotMatch(overviewBlock, /claimOpeningAll|claimBattlePassAll/, '开业大吉与爆单计划不应再堆在概览里')
   assert.match(view, /template v-else-if="section === 'opening'"/)
   assert.match(view, /template v-else-if="section === 'battlePass'"/)
@@ -250,6 +259,15 @@ test('餐厅后端协议、场景登录、只读接口白名单和路由接线�
   assert.doesNotMatch(read('web/src/components/RestaurantTaskPanel.vue'), /i-carbon-progress\b/, '避免使用不存在的 carbon-progress 图标')
   const switchGroups = read('web/src/utils/restaurant-automation.ts')
   assert.match(switchGroups, /restaurant_auto_study/)
+  assert.match(switchGroups, /restaurant_auto_study_fast/)
+  assert.match(switchGroups, /优先主菜，没有时选其他菜系最高等级/)
+  assert.match(switchGroups, /restaurant_auto_gift_decor/)
+  assert.match(strategyPanel, /restaurant_auto_study_fast/)
+  assert.match(strategyPanel, /优先主菜，没有时选其他菜系最高等级/)
+  assert.match(strategyPanel, /restaurant_auto_gift_decor/)
+  assert.match(read('web/src/components/restaurant/RestaurantVisitPolicy.vue'), /restaurant_decor_gift_gids/)
+  assert.match(read('web/src/utils/bulk-account-settings.mjs'), /restaurant_auto_study_fast/)
+  assert.match(read('web/src/utils/bulk-account-settings.mjs'), /restaurant_auto_gift_decor/)
   assert.match(switchGroups, /restaurant_auto_mall_opening_share/)
   // 面板只编辑账号设置传入的 automation，由卡片统一「保存并关闭」，不再自己读写配置，
   // 否则两份副本互相覆盖：先存餐厅、再存别的卡片时会把餐厅开关写回旧值。
@@ -332,4 +350,11 @@ test('餐厅页暗色模式为 --rest-* 卡片/文字/边框和 Hero 背景提�
   const decor = read('web/src/components/RestaurantDecorRoom.vue')
   assert.match(decor, /\.dark \.decor-preview \{/)
   assert.match(decor, /\.dark \.decor-editor__dirty \{/)
+})
+test('餐厅好友访问范围组件进入即预读好友缓存，空缓存时回退 /api/friends 避免仅显示数字 GID', () => {
+  const visitPolicy = read('web/src/components/restaurant/RestaurantVisitPolicy.vue')
+  assert.match(visitPolicy, /useFriendStore/)
+  assert.match(visitPolicy, /api\.get\('\/api\/friends\/cache'/)
+  assert.match(visitPolicy, /api\.get\('\/api\/friends'/)
+  assert.match(visitPolicy, /watch\(\(\) => props\.accountId,[\s\S]*immediate: true/)
 })
