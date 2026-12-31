@@ -4,7 +4,7 @@ const { rpc, inScene, error } = require('./transport');
 const { currentRound, stopOnGatewayYield } = require('./round');
 const { readSnapshot } = require('./state');
 const model = require('./model');
-const { activeStudyTaskTargets } = require('./study-targets');
+const { activeStudyTaskTargets, isBotAvatarUrl } = require('./study-targets');
 const { log, logWarn } = require('../../utils/utils');
 
 /**
@@ -74,10 +74,26 @@ function hostTypeValue(value: any): number {
     return Number.isSafeInteger(n) && n >= 0 && n <= 10 ? n : 0;
 }
 
-/** 手动查看任务机器人时，即使调用方未显式传 host_type，也从当前餐厅任务识别。 */
+function errorCode(cause: any): number {
+    return Number(cause?.code) || Number(String(cause?.message || cause || '').match(/code=(\d+)/)?.[1] || 0);
+}
+
+function isBotFriendGid(gid: string): boolean {
+    try {
+        const match = model.mapFriends().find((f: any) => String(f?.gid || '') === gid);
+        return Boolean(match && isBotAvatarUrl(match.avatarUrl));
+    } catch {
+        return false;
+    }
+}
+
+/** 手动查看机器人好友或任务机器人时，即使调用方未显式传 host_type（或传 0），也自动识别为 host_type=1。 */
 async function resolveVisitHostType(payload: any, gid: string): Promise<number> {
-    if (Object.hasOwn(payload, 'hostType') || Object.hasOwn(payload, 'host_type'))
-        return hostTypeValue(payload.hostType ?? payload.host_type);
+    if (Object.hasOwn(payload, 'hostType') || Object.hasOwn(payload, 'host_type')) {
+        const explicit = hostTypeValue(payload.hostType ?? payload.host_type);
+        if (explicit > 0) return explicit;
+    }
+    if (isBotFriendGid(gid)) return 1;
     try {
         const reply = await rpc('tasks', { global_scene_id: 3 });
         if (activeStudyTaskTargets(model.mapTasks(reply)).some((target: any) => target.gid === gid)) return 1;
@@ -533,7 +549,7 @@ async function operate(action: string, input: any = {}): Promise<any> {
             if (gidText && !/^\d{1,20}$/.test(gidText)) throw error('RESTAURANT_INVALID_INPUT', '好友 GID 无效');
             let reply: any;
             if (gidText) {
-                await rpc('enterFriend', { host_gid: gidText, global_scene_id: 3, reason: 2 }, true);
+                await rpc('enterFriend', { host_gid: gidText, global_scene_id: 3, reason: 2 }, true, { expectedErrorCodes: [1054003, 1005030] });
                 try {
                     reply = await rpc('cleanTrash', { host_gid: gidText, trash_ids: Buffer.alloc(0) }, true);
                 } finally {
@@ -554,7 +570,7 @@ async function operate(action: string, input: any = {}): Promise<any> {
             if (gidText && !/^\d{1,20}$/.test(gidText)) throw error('RESTAURANT_INVALID_INPUT', '好友 GID 无效');
             let reply: any;
             if (gidText) {
-                await rpc('enterFriend', { host_gid: gidText, global_scene_id: 3, reason: 2 }, true);
+                await rpc('enterFriend', { host_gid: gidText, global_scene_id: 3, reason: 2 }, true, { expectedErrorCodes: [1054003, 1005030] });
                 try {
                     reply = await rpc('cleanSocialItems', { host_gid: gidText }, true);
                 } finally {
@@ -615,7 +631,7 @@ async function operate(action: string, input: any = {}): Promise<any> {
                 sceneHost.host_type = hostType;
             }
             // 服务端要求必须身处对方餐厅场景内才能发起偷师，否则返回「不在对方餐厅内，需先进入好友餐厅」。
-            await rpc('enterFriend', { ...sceneHost, reason: 2 }, true);
+            await rpc('enterFriend', { ...sceneHost, reason: 2 }, true, { expectedErrorCodes: [1054003, 1005030] });
             let reply: any;
             try {
                 reply = await rpc('dispatchStudy', request, true);
@@ -674,7 +690,7 @@ async function operate(action: string, input: any = {}): Promise<any> {
                 break;
             }
             try {
-                const reply = await rpc('recallStudy', { dispatch_id: dispatchId }, true);
+                const reply = await rpc('recallStudy', { dispatch_id: dispatchId }, true, { expectedErrorCodes: [1054111] });
                 const gain = reply.gain_result || {};
                 const gained = model.num(gain.gained_proficiency);
                 const total = model.num(gain.total_proficiency);
@@ -691,13 +707,37 @@ async function operate(action: string, input: any = {}): Promise<any> {
         }
         case 'visitFriend': {
             const gid = gidValue(payload.gid);
-            const hostType = await resolveVisitHostType(payload, gid);
-            const host = {
+            let hostType = await resolveVisitHostType(payload, gid);
+            const makeHost = (type: number) => ({
                 host_gid: gid,
                 global_scene_id: 3,
-                ...(hostType > 0 ? { host_type: hostType } : {}),
-            };
-            await rpc('enterFriend', { ...host, reason: 2 }, true);
+                ...(type > 0 ? { host_type: type } : {}),
+            });
+            let host = makeHost(hostType);
+            try {
+                await rpc('enterFriend', { ...host, reason: 2 }, true, { expectedErrorCodes: [1054003, 1005030, 1000020] });
+            } catch (cause: any) {
+                const code = errorCode(cause);
+                if (code !== 1000020 && code !== 1054003) throw cause;
+                if (hostType === 0) {
+                    hostType = 1;
+                    host = makeHost(hostType);
+                    try {
+                        await rpc('enterFriend', { ...host, reason: 2 }, true, { expectedErrorCodes: [1054003, 1005030, 1000020] });
+                    } catch (retryCause: any) {
+                        // 首次 1054003（餐厅未创建）且按机器人重试仍失败时保留原始错误；1000020 则给出友好提示。
+                        if (code === 1054003) throw cause;
+                        if (errorCode(retryCause) === 1000020) {
+                            throw error('RESTAURANT_FRIEND_UNREACHABLE', '该好友或系统 NPC 暂不支持进入餐厅（code=1000020）');
+                        }
+                        throw retryCause;
+                    }
+                } else if (code === 1000020) {
+                    throw error('RESTAURANT_FRIEND_UNREACHABLE', '该好友或系统 NPC 暂不支持进入餐厅（code=1000020）');
+                } else {
+                    throw cause;
+                }
+            }
             let viewReply: any = null;
             let candidateReply: any = null;
             let leaveError = '';
@@ -949,7 +989,12 @@ async function operate(action: string, input: any = {}): Promise<any> {
                 }
                 if (remainingClaimable.length) {
                     const timesByTier = new Map<number, number>();
-                    for (const tier of remainingClaimable) timesByTier.set(tier.tierId, (timesByTier.get(tier.tierId) || 0) + 1);
+                    for (const tier of remainingClaimable) {
+                        // 免费/进阶两条轨道在合并后的档位里各算一次；服务端按 tier_id 逐条领取时
+                        // 两轨都可领需要各发一次请求，不能按合并后的档位数只发一次。
+                        const tracks = (tier.freeCanClaim ? 1 : 0) + (tier.paidCanClaim ? 1 : 0);
+                        timesByTier.set(tier.tierId, Math.max(1, tracks));
+                    }
                     const calls: number[] = [];
                     for (const [tierId, times] of timesByTier) {
                         for (let i = 0; i < times; i += 1) calls.push(tierId);
@@ -1112,7 +1157,7 @@ async function operate(action: string, input: any = {}): Promise<any> {
                 };
                 if (isFriendHost) {
                     const sceneHost = { host_gid: targetHostGid, global_scene_id: 3 };
-                    await rpc('enterFriend', { ...sceneHost, reason: 2 }, true);
+                    await rpc('enterFriend', { ...sceneHost, reason: 2 }, true, { expectedErrorCodes: [1054003, 1005030] });
                     try {
                         await sendDecorUse();
                     } finally {

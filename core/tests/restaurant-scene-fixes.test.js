@@ -133,10 +133,86 @@ test('core/src/services/restaurant/model.ts 未解锁的爆单计划奖励组不
     const unlocked = model.mapBattlePassActivity({ activities: [{
         activity: { activity_id: 13 },
         growth_fund: { groups: [{ group_id: 1, unlocked: true, tiers: [
-            { tier_id: 1, group_id: 1, state: 2, reached: true, claimable: false },
+            { tier_id: 1, group_id: 1, state: 2, reached: true, claimable: false, reward: [{ id: 1036, count: 1 }] },
         ] }] },
     }] });
     assert.equal(unlocked.claimableCount, 1, '已解锁奖励组继续兼容 state=2 兜底');
+});
+
+test('core/src/services/restaurant/model.ts 爆单计划按 groups 双轨读取 reward，不被顶层 legacy tiers 覆盖', () => {
+    const model = require('../dist/services/restaurant/model');
+    const activity = model.mapBattlePassActivity({ activities: [{
+        activity: { activity_id: 222, name: '爆单计划', begin_time: 1, end_time: 2 },
+        growth_fund: {
+            unlocked: false,
+            level: 0,
+            score: 30,
+            // 顶层 legacy tiers 只带普通档奖励，且同样放在 reward 字段；旧实现会把它误当进阶奖励展示。
+            tiers: [
+                { tier_id: 1, group_id: 1, state: 2, reached: true, reward: [{ id: 1036, count: 50 }] },
+                { tier_id: 2, group_id: 1, state: 2, reached: true, reward: [{ id: 80041, count: 1 }] },
+                { tier_id: 3, group_id: 1, state: 2, reached: true, reward: [{ id: 6021, count: 1 }] },
+            ],
+            groups: [
+                {
+                    group_id: 1,
+                    unlocked: true,
+                    level: 3,
+                    tiers: [
+                        { tier_id: 1, group_id: 1, state: 2, reached: true, reward: [{ id: 1036, count: 50 }] },
+                        { tier_id: 2, group_id: 1, state: 2, reached: true, reward: [{ id: 80041, count: 1 }] },
+                        { tier_id: 3, group_id: 1, state: 2, reached: true, reward: [{ id: 6021, count: 1 }] },
+                    ],
+                },
+                {
+                    group_id: 2,
+                    unlocked: false,
+                    tiers: [
+                        { tier_id: 1, group_id: 2, state: 1, reward: [{ id: 101673, count: 1 }] },
+                        { tier_id: 2, group_id: 2, state: 1, reward: [{ id: 6022, count: 1 }] },
+                        { tier_id: 3, group_id: 2, state: 1, reward: [{ id: 1036, count: 50 }] },
+                    ],
+                },
+            ],
+        },
+    }] });
+    assert.ok(activity);
+    assert.equal(activity.level, 3, '计划等级取免费组 level，而不是顶层恒为 0 的 level');
+    assert.equal(activity.unlocked, false);
+    assert.equal(activity.tiers.length, 3, '同一等级的免费/进阶轨道合并为一行');
+    assert.deepEqual(activity.tiers.map((tier) => tier.freeRewards.map((r) => [r.itemId, r.amount])), [
+        [[1036, 50]],
+        [[80041, 1]],
+        [[6021, 1]],
+    ]);
+    assert.deepEqual(activity.tiers.map((tier) => tier.paidRewards.map((r) => [r.itemId, r.amount])), [
+        [[101673, 1]],
+        [[6022, 1]],
+        [[1036, 50]],
+    ]);
+    assert.ok(activity.tiers.every((tier) => tier.freeCanClaim && !tier.paidCanClaim));
+    assert.equal(activity.claimableCount, 3);
+
+    const paidUnlocked = model.mapBattlePassActivity({ activities: [{
+        activity: { activity_id: 223, name: '爆单计划' },
+        growth_fund: {
+            unlocked: true,
+            groups: [
+                { group_id: 1, unlocked: true, level: 1, tiers: [
+                    { tier_id: 1, group_id: 1, state: 3, reached: true, free_claimed: true, reward: [{ id: 1036, count: 50 }] },
+                ] },
+                { group_id: 2, unlocked: true, tiers: [
+                    { tier_id: 1, group_id: 2, state: 2, reached: true, reward: [{ id: 101673, count: 1 }] },
+                ] },
+            ],
+        },
+    }] });
+    assert.equal(paidUnlocked.tiers[0].freeClaimed, true);
+    assert.equal(paidUnlocked.tiers[0].paidClaimed, false);
+    assert.equal(paidUnlocked.tiers[0].freeCanClaim, false);
+    assert.equal(paidUnlocked.tiers[0].paidCanClaim, true);
+    assert.equal(paidUnlocked.tiers[0].canClaim, true);
+    assert.equal(paidUnlocked.claimableCount, 1);
 });
 
 test('core/src/services/restaurant/actions.ts 未解锁的爆单计划档位不发送领取请求', async (t) => {
@@ -335,10 +411,17 @@ function mockRestaurantAutomation(t, snapshot, rpcImpl, autoCfg, options = {}) {
     const mock = (id, exports) => { require.cache[id] = { id, filename: id, loaded: true, exports }; };
     const realPaths = require(pathsId);
     mock(pathsId, { ...realPaths, getDataFile: (filename) => path.join(dataDir, filename) });
-    if (autoCfg) {
-        const realStore = require(storeId);
-        mock(storeId, { ...realStore, getAutomation: () => autoCfg });
-    }
+    const realStore = require(storeId);
+    const automationUpdates = [];
+    mock(storeId, {
+        ...realStore,
+        ...(autoCfg ? { getAutomation: () => autoCfg } : {}),
+        setAutomation: (key, value) => {
+            automationUpdates.push([key, structuredClone(value)]);
+            if (autoCfg) autoCfg[key] = structuredClone(value);
+            return autoCfg || {};
+        },
+    });
     mock(ids[1], {
         isRestaurantUnlocked: () => true, inRestaurantScene: run => run(),
         getRestaurantState: async () => (typeof snapshot === 'function' ? snapshot() : structuredClone(snapshot)),
@@ -350,7 +433,7 @@ function mockRestaurantAutomation(t, snapshot, rpcImpl, autoCfg, options = {}) {
         error: (code, message) => Object.assign(new Error(message), { code }),
     });
     delete require.cache[ids.at(-1)];
-    return { automation: require(ids.at(-1)), operations, rpcCalls, errors, skips, dataDir };
+    return { automation: require(ids.at(-1)), operations, rpcCalls, errors, skips, dataDir, automationUpdates };
 }
 
 const ONLY_STUDY = {
@@ -776,7 +859,7 @@ test('core/src/services/restaurant/auto-social.ts 偷师遇到 1054101（等级�
     assert.deepEqual(cleaned, ['1002', '1003'], '跳过 10001 后仍应继续巡查并清理其余好友');
     assert.deepEqual(studied, ['1002', '1003'], '10001 进场被拒跳过，1002 偷师未开放跳过，继续检查 1003');
     assert.equal(left.includes('10001'), false, 'EnterScene 明确返回 1000020 未入场，不能补发 LeaveScene');
-    assert.deepEqual(entered.filter(g => g === '10001').length, 2, '巡查与偷师均跳过 10001 而不中断');
+    assert.deepEqual(entered.filter(g => g === '10001').length, 1, '巡查记录 1000020 锁定后，同轮偷师直接跳过不再重复进场');
 });
 
 test('core/src/services/restaurant/auto-social.ts EnterScene 明确返回未知服务端错误时不补发 LeaveScene，超时仍保守退场', async (t) => {
@@ -1260,11 +1343,11 @@ test('core/src/services/restaurant/auto-social.ts 优先查看比自己等级高
     let myLevel = 10;
     let learned1901003 = false;
     const friends = [
-        { gid: '4001', name: '低级小号', level: 5 },
-        { gid: '4002', name: '平级好友', level: 50 },
-        { gid: '4003', name: '高等级已学完但有高阶菜', level: 180 },
-        { gid: '4004', name: '高等级有可学菜', level: 190 },
-        { gid: '4005', name: '高等级未开放', level: 170 },
+        { gid: '4001', name: '低级小号', level: 999, restaurantLevel: 4 },
+        { gid: '4002', name: '平级好友', level: 500, restaurantLevel: 6 },
+        { gid: '4003', name: '高等级已学完但有高阶菜', level: 10, restaurantLevel: 30 },
+        { gid: '4004', name: '高等级有可学菜', level: 5, restaurantLevel: 35 },
+        { gid: '4005', name: '高等级未开放', level: 12, restaurantLevel: 25 },
     ];
     const autoCfg = {
         ...ONLY_STUDY,
@@ -1404,6 +1487,59 @@ test('core/src/services/restaurant/auto-social.ts 超过 8 位白名单且前 10
     assert.deepEqual(runB.errors, []);
 });
 
+test('core/src/services/restaurant/auto-social.ts 极速偷师候选在派遣时满位或刚偷过，继续扫描此前跳过比较的白名单好友', async (t) => {
+    for (const code of [1054106, 1054108]) {
+        const visited = [];
+        const dispatched = [];
+        const run = mockRestaurantAutomation(t, {
+            exists: true,
+            info: { level: 29 },
+            friends: [
+                { gid: '6101', name: '首轮最优候选', level: 100 },
+                { gid: '6102', name: '同级对照好友', level: 90 },
+                { gid: '6103', name: '应继续尝试的下一位', level: 20 },
+            ],
+            recipes: [],
+            studyDispatches: [],
+            bag: { bagType: 3, allItems: [{ itemId: 1034, count: 50000, realCount: 50000 }] },
+        }, studyRpc((method, input) => {
+            if (method === 'studyCandidates') {
+                visited.push(input.host_gid);
+                if (input.host_gid === '6101') {
+                    return { candidates: [{ dish_id: 1903014, total_proficiency: 0, proficiency_cap: 5, preview: { plan_study_sec: 1200, expected_proficiency: 5, max_tuition: { id: 1034, count: 1500 } } }] };
+                }
+                if (input.host_gid === '6103') {
+                    return { candidates: [{ dish_id: 1901003, total_proficiency: 0, proficiency_cap: 5, preview: { plan_study_sec: 1200, expected_proficiency: 5, max_tuition: { id: 1034, count: 600 } } }] };
+                }
+                return { candidates: [] };
+            }
+            if (method === 'dispatchStudy') {
+                dispatched.push(input);
+                if (input.host_gid === '6101') {
+                    throw Object.assign(new Error(`DispatchStudy 错误: code=${code} 暂不可偷`), { code });
+                }
+                return { dispatch_id: code === 1054106 ? '6110' : '6111', preview: { plan_study_sec: 1200, max_tuition: { id: 1034, count: 600 } } };
+            }
+            return {};
+        }), undefined, { userLevel: 58 });
+
+        const result = await run.automation.runRestaurantAutomation({
+            ...ONLY_STUDY,
+            restaurant_auto_study_fast: true,
+            restaurant_friend_gids: ['6101', '6102', '6103'],
+            restaurant_study_limit: 50000,
+        });
+
+        assert.equal(result.completed, 1, `code=${code} 时不能因首轮候选失败而提前结束`);
+        assert.deepEqual(visited, ['6101', '6102', '6103'], `code=${code} 后应继续扫描中断位置的下一位好友`);
+        assert.deepEqual(dispatched, [
+            { host_gid: '6101', dish_id: 1903014 },
+            { host_gid: '6103', dish_id: 1901003 },
+        ]);
+        assert.deepEqual(run.errors, []);
+    }
+});
+
 test('core/src/services/restaurant-automation.ts 极速偷师因接待位满未派出时安排 5 分钟补醒并记录清晰跳过原因，不沿用召回前旧快照误排 5 秒空跑', async (t) => {
     let studyStatus = 1;
     let remainingSec = 20;
@@ -1456,10 +1592,10 @@ test('core/src/services/restaurant/auto-social.ts 关闭极速偷师时同样记
     const visited = [];
     const dispatched = [];
     const friends = [
-        { gid: '8001', name: '低级小号', level: 8 },
-        { gid: '8002', name: '高等级已学完', level: 185 },
-        { gid: '8003', name: '高等级未开放', level: 175 },
-        { gid: '8004', name: '高等级有可学菜', level: 165 },
+        { gid: '8001', name: '低级小号', level: 999, restaurantLevel: 3 },
+        { gid: '8002', name: '高等级已学完', level: 10, restaurantLevel: 35 },
+        { gid: '8003', name: '高等级未开放', level: 8, restaurantLevel: 30 },
+        { gid: '8004', name: '高等级有可学菜', level: 6, restaurantLevel: 25 },
     ];
     const autoCfg = {
         ...ONLY_STUDY,
@@ -1962,4 +2098,450 @@ test('偷师待缴学费（1054111）协议编解码、预算保护自动结清�
     );
     assert.deepEqual(calls.map(c => c[0]), ['studyDispatches']);
     social.clearStudyTuitionBlock();
+});
+
+test('core/src/services/restaurant/transport.ts rpc 将 expectedErrorCodes 透传给 network.sendMsgAsync，避免预期拒绝码刷系统告警', async (t) => {
+    const { loadProto, types } = require('../dist/utils/proto');
+    await loadProto();
+    const networkId = require.resolve('../dist/utils/network');
+    const transportId = require.resolve('../dist/services/restaurant/transport');
+    const saved = new Map([networkId, transportId].map(id => [id, require.cache[id]]));
+    t.after(() => {
+        for (const [id, entry] of saved) {
+            if (entry) require.cache[id] = entry;
+            else delete require.cache[id];
+        }
+    });
+
+    const sent = [];
+    require.cache[networkId] = {
+        id: networkId,
+        filename: networkId,
+        loaded: true,
+        exports: {
+            sendMsgAsync: async (service, method, body, options) => {
+                sent.push({ service, method, options });
+                return { body: types.RestaurantEnterSceneReply.encode({ global_scene_id: 3 }).finish() };
+            },
+            getUserState: () => ({ unlockedSceneIds: [1, 3], globalSceneId: 3 }),
+            getWs: () => ({}),
+            loginGameScene: async () => ({}),
+        },
+    };
+    delete require.cache[transportId];
+    const { rpc } = require(transportId);
+    await rpc('enterFriend', { host_gid: '10001', global_scene_id: 3, reason: 2 }, true, {
+        expectedErrorCodes: [1054003, 1005030, 1000020],
+    });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].service, 'gamepb.visitpb.VisitService');
+    assert.equal(sent[0].method, 'EnterScene');
+    assert.deepEqual(sent[0].options.expectedErrorCodes, [1054003, 1005030, 1000020]);
+});
+
+test('core/src/services/restaurant/auto-social.ts 好友巡查建档跳过 1054003/1000020、不影响 1054101，且白名单中的任务机器人不以 host_type=0 进入', async (t) => {
+    const friends = [
+        { gid: '20001', name: '未建餐厅甲', level: 10 },
+        { gid: '20002', name: '小果NPC', level: 1 },
+        { gid: '20003', name: '正常好友丙', level: 25 },
+        { gid: '20004', name: '低级餐厅丁', level: 15 },
+        { gid: '29309', name: '任务机器人', level: 20, hostType: 1 },
+    ];
+    const enterCalls = [];
+    const { runWithSendContext, getAmbientSendContext } = require('../dist/services/ranch/context');
+    const run = mockRestaurantAutomation(t, {
+        exists: true,
+        friends,
+        recipes: STUDY_RECIPES,
+        tasks: [{ id: 1, desc: '在好友 29309 的餐厅偷师『糖醋里脊』', params: ['29309', '1903014'], progress: 0, totalProgress: 1, isUnlocked: true, isClaimed: false }],
+        studyDispatches: [],
+    }, async (method, input) => {
+        if (method === 'enterFriend') {
+            enterCalls.push({ gid: String(input.host_gid), hostType: Number(input.host_type || 0) });
+            getAmbientSendContext()?.onSent('gamepb.visitpb.VisitService', 'EnterScene');
+            if (String(input.host_gid) === '20001') {
+                throw Object.assign(new Error('gamepb.visitpb.VisitService.EnterScene 错误: code=1054003 餐厅未创建'), { code: 1054003 });
+            }
+            if (String(input.host_gid) === '20002' || (String(input.host_gid) === '29309' && Number(input.host_type || 0) !== 1)) {
+                throw Object.assign(new Error('gamepb.visitpb.VisitService.EnterScene 错误: code=1000020 请求参数错误'), { code: 1000020 });
+            }
+            return { global_scene_id: 3 };
+        }
+        if (method === 'leaveFriend') return { ok: true };
+        if (method === 'visitorView') {
+            return { restaurant: { brief: { level: 12, cuisine_id: 1 }, social: { can_clean_trash: false, trashes: [] } } };
+        }
+        if (method === 'studyCandidates') {
+            if (String(input.host_gid) === '20004') {
+                throw Object.assign(new Error('gamepb.restaurantpb.RestaurantStudyService.GetStudyCandidates 错误: code=1054101 偷师未开放'), { code: 1054101 });
+            }
+            return { candidates: [] };
+        }
+        return {};
+    });
+
+    const auto = {
+        restaurant_auto_enabled: true,
+        restaurant_auto_patrol: true,
+        restaurant_auto_study: true,
+        restaurant_friend_gids: ['20001', '20002', '20003', '20004', '29309'],
+        restaurant_auto_mall_free: false,
+        restaurant_auto_mall_daily_welfare: false,
+        restaurant_auto_mall_opening_share: false,
+    };
+
+    // 第 1 轮：巡查探测到 20001(1054003) 和 20002(1000020) 并记入档案；29309 仅在偷师中以 host_type=1 访问
+    const res1 = await runWithSendContext({ check: () => null, onSent: () => {} }, () => run.automation.runRestaurantAutomation(auto));
+    assert.equal(res1.ok, true);
+    assert.equal(enterCalls.filter(c => c.gid === '20001').length, 1, '20001 巡查遇 1054003 后，同轮偷师不再重复进场');
+    assert.equal(enterCalls.filter(c => c.gid === '20002').length, 1, '20002 巡查遇 1000020 后，同轮偷师不再重复进场');
+    assert.equal(enterCalls.some(c => c.gid === '29309' && c.hostType === 0), false, '任务机器人绝不能以 host_type=0 进入餐厅');
+    assert.equal(enterCalls.some(c => c.gid === '29309' && c.hostType === 1), true, '任务机器人仍应以 host_type=1 参与偷师');
+
+    // 第 2 轮：20001(1054003) 和 20002(1000020) 均跳过，20004(1054101 仅偷师未开放) 仍可正常巡查
+    enterCalls.length = 0;
+    const res2 = await runWithSendContext({ check: () => null, onSent: () => {} }, () => run.automation.runRestaurantAutomation(auto));
+    assert.equal(res2.ok, true);
+    assert.equal(enterCalls.some(c => c.gid === '20001'), false, '冷却期内未升级的 1054003 好友不再重复 EnterScene');
+    assert.equal(enterCalls.some(c => c.gid === '20002'), false, '1000020 不可进入目标永久跳过');
+    assert.equal(enterCalls.some(c => c.gid === '20004'), true, '仅偷师未开放（1054101）的好友餐厅已创建，仍正常巡查');
+
+    // 20001 农场升级后允许巡查复查，20002 即使升级也依然永久跳过
+    friends[0].level = 11;
+    friends[1].level = 2;
+    enterCalls.length = 0;
+    const res3 = await runWithSendContext({ check: () => null, onSent: () => {} }, () => run.automation.runRestaurantAutomation(auto));
+    assert.equal(res3.ok, true);
+    assert.equal(enterCalls.some(c => c.gid === '20001'), true, '1054003 好友农场升级后允许复查');
+    assert.equal(enterCalls.some(c => c.gid === '20002'), false, '1000020 不可进入目标即使升级也不再复查');
+});
+
+test('core/src/services/restaurant/actions.ts 手动查看机器人好友会自动识别 img_botHead、遇 1000020 自动以 host_type=1 重试并在仍失败时给出清晰提示', async (t) => {
+    const friendId = require.resolve('../dist/services/friend');
+    const savedFriend = require.cache[friendId];
+    t.after(() => {
+        if (savedFriend) require.cache[friendId] = savedFriend;
+        else delete require.cache[friendId];
+    });
+    require.cache[friendId] = {
+        id: friendId,
+        filename: friendId,
+        loaded: true,
+        exports: {
+            getFriendsListCacheOnly: () => [
+                { gid: '10001', name: '小果', avatarUrl: 'gui/texture/common/img_botHead5/spriteFrame', level: 66 },
+                { gid: '30001', name: '未标记机器人', avatarUrl: '', level: 50 },
+            ],
+        },
+    };
+
+    // 1. 头像为 img_botHead 的好友直接以 host_type=1 进入，不额外查 tasks
+    const botSeq = [];
+    const botActions = mockRestaurantActions(t, async (method, input) => {
+        botSeq.push([method, input]);
+        if (method === 'enterFriend') return { global_scene_id: 3 };
+        if (method === 'visitorView') return { restaurant: { brief: { name: '小果餐厅', level: 10 } } };
+        if (method === 'studyCandidates') return { candidates: [] };
+        if (method === 'leaveFriend') return {};
+        return {};
+    });
+    const botRes = await botActions.operate('visitFriend', { gid: '10001' });
+    assert.equal(botRes.visit.hostType, 1);
+    assert.deepEqual(botSeq, [
+        ['enterFriend', { host_gid: '10001', global_scene_id: 3, host_type: 1, reason: 2 }],
+        ['visitorView', { host_gid: '10001', host_type: 1 }],
+        ['studyCandidates', { host_gid: '10001', host_type: 1 }],
+        ['leaveFriend', { host_gid: '10001', global_scene_id: 3, host_type: 1 }],
+    ]);
+
+    // 2. 未识别为机器人但 host_type=0 返回 1000020 时，自动以 host_type=1 重试一次并透传 hostType=1
+    const retrySeq = [];
+    const retryActions = mockRestaurantActions(t, async (method, input) => {
+        retrySeq.push([method, input]);
+        if (method === 'tasks') return { task_info: {} };
+        if (method === 'enterFriend') {
+            if (!input.host_type) {
+                throw Object.assign(new Error('gamepb.visitpb.VisitService.EnterScene 错误: code=1000020 请求参数错误'), { code: 1000020 });
+            }
+            return { global_scene_id: 3 };
+        }
+        if (method === 'visitorView') return { restaurant: { brief: { name: '兜底机器人餐厅', level: 12 } } };
+        if (method === 'studyCandidates') return { candidates: [] };
+        if (method === 'leaveFriend') return {};
+        return {};
+    });
+    const retryRes = await retryActions.operate('visitFriend', { gid: '30001' });
+    assert.equal(retryRes.visit.hostType, 1);
+    assert.deepEqual(retrySeq, [
+        ['tasks', { global_scene_id: 3 }],
+        ['enterFriend', { host_gid: '30001', global_scene_id: 3, reason: 2 }],
+        ['enterFriend', { host_gid: '30001', global_scene_id: 3, host_type: 1, reason: 2 }],
+        ['visitorView', { host_gid: '30001', host_type: 1 }],
+        ['studyCandidates', { host_gid: '30001', host_type: 1 }],
+        ['leaveFriend', { host_gid: '30001', global_scene_id: 3, host_type: 1 }],
+    ]);
+
+    // 3. host_type=1 依然返回 1000020 时抛出友好错误且不调用 leaveFriend
+    const failSeq = [];
+    const failActions = mockRestaurantActions(t, async (method, input) => {
+        failSeq.push([method, input]);
+        if (method === 'enterFriend') {
+            throw Object.assign(new Error('gamepb.visitpb.VisitService.EnterScene 错误: code=1000020 请求参数错误'), { code: 1000020 });
+        }
+        return {};
+    });
+    await assert.rejects(
+        failActions.operate('visitFriend', { gid: '10001' }),
+        { code: 'RESTAURANT_FRIEND_UNREACHABLE', message: /暂不支持进入餐厅（code=1000020）/ },
+    );
+    assert.deepEqual(failSeq, [
+        ['enterFriend', { host_gid: '10001', global_scene_id: 3, host_type: 1, reason: 2 }],
+    ]);
+
+    // 4. 未识别机器人遇 1054003 也自动以 host_type=1 重试，成功则打开机器人餐厅；重试失败则保留原始 1054003
+    const retry1054Seq = [];
+    const retry1054Actions = mockRestaurantActions(t, async (method, input) => {
+        retry1054Seq.push([method, input]);
+        if (method === 'tasks') return { task_info: {} };
+        if (method === 'enterFriend') {
+            if (!input.host_type) {
+                throw Object.assign(new Error('gamepb.visitpb.VisitService.EnterScene 错误: code=1054003 餐厅未创建'), { code: 1054003 });
+            }
+            return { global_scene_id: 3 };
+        }
+        if (method === 'visitorView') return { restaurant: { brief: { name: '1054003兜底机器人', level: 15 } } };
+        if (method === 'studyCandidates') return { candidates: [] };
+        if (method === 'leaveFriend') return {};
+        return {};
+    });
+    const retry1054Res = await retry1054Actions.operate('visitFriend', { gid: '30001', hostType: 0 });
+    assert.equal(retry1054Res.visit.hostType, 1);
+    assert.equal(retry1054Res.visit.info.name, '1054003兜底机器人');
+    assert.deepEqual(retry1054Seq.slice(0, 3), [
+        ['tasks', { global_scene_id: 3 }],
+        ['enterFriend', { host_gid: '30001', global_scene_id: 3, reason: 2 }],
+        ['enterFriend', { host_gid: '30001', global_scene_id: 3, host_type: 1, reason: 2 }],
+    ]);
+});
+
+test('core/src/services/restaurant/auto-social.ts 极速偷师按未学菜系与餐厅等级门槛自动加白名单，且机器人偷师带 host_type=1、巡查跳过机器人', async (t) => {
+    const catalog = require('../dist/services/restaurant/catalog');
+    const allDishes = Object.entries(catalog.dishes || {}).map(([id, d]) => ({ id: Number(id), ...d }));
+    const lv7Dish = allDishes.find(d => d.type === 'main' && d.level === 7 && d.cuisineId === 2);
+    assert.ok(lv7Dish, '目录中应存在鲁菜(2) Lv.7 主菜');
+    // 我餐厅 Lv.10：川菜(1)当前等级全部学会；其余菜系 Lv.5 及以下已掌握，鲁菜(2)未学最低门槛为 Lv.7
+    const recipes = allDishes
+        .filter(d => (d.cuisineId === 1 && d.level <= 10) || d.level <= 5)
+        .map(d => ({ recipeId: d.id, notMastered: false, mastered: true, levelLocked: false }));
+
+    const enterCalls = [];
+    const dispatched = [];
+    const autoCfg = {
+        ...ONLY_STUDY,
+        restaurant_auto_patrol: true,
+        restaurant_auto_study_fast: true,
+        restaurant_friend_gids: [],
+        restaurant_friend_blacklist: ['9305'],
+        restaurant_study_limit: 50000,
+    };
+    const friends = [
+        { gid: '9301', name: '高农场低餐厅鲁菜', level: 300, restaurantLevel: 5, cuisineId: 2 },
+        { gid: '9302', name: '鲁菜同门槛餐厅', level: 1, restaurantLevel: 7, cuisineId: 2 },
+        { gid: '9303', name: '鲁菜高餐厅', level: 2, restaurantLevel: 10, cuisineId: 2 },
+        { gid: '9306', name: '已学完川菜高餐厅', level: 200, restaurantLevel: 10, cuisineId: 1 },
+        { gid: '9307', name: '未知菜系高餐厅', level: 200, restaurantLevel: 10 },
+        { gid: '9304', name: '头像机器人', level: 1, avatarUrl: 'gui/texture/common/img_botHead5/spriteFrame' },
+        { gid: '9305', name: '黑名单高餐厅鲁菜', level: 200, restaurantLevel: 40, cuisineId: 2 },
+    ];
+    const run = mockRestaurantAutomation(t, {
+        exists: true,
+        info: { level: 10 },
+        friends,
+        recipes,
+        studyDispatches: [],
+        bag: { bagType: 3, allItems: [{ itemId: 1034, count: 50000, realCount: 50000 }] },
+    }, async (method, input) => {
+        if (method === 'enterFriend') {
+            enterCalls.push({ gid: String(input.host_gid), hostType: Number(input.host_type || 0) });
+            return { global_scene_id: 3 };
+        }
+        if (method === 'leaveFriend') return { ok: true };
+        if (method === 'visitorView') {
+            return { restaurant: { brief: { level: 10, cuisine_id: 2 }, social: {} } };
+        }
+        if (method === 'studyCandidates') {
+            if (String(input.host_gid) === '9304') {
+                return {
+                    candidates: [{
+                        dish_id: lv7Dish.id,
+                        total_proficiency: 0,
+                        proficiency_cap: 5,
+                        preview: { plan_study_sec: 1200, expected_proficiency: 5, max_tuition: { id: 1034, count: 600 } },
+                    }],
+                };
+            }
+            return { candidates: [] };
+        }
+        if (method === 'dispatchStudy') {
+            dispatched.push(input);
+            return { dispatch_id: '930401', preview: { plan_study_sec: 1200, max_tuition: { id: 1034, count: 600 } } };
+        }
+        return {};
+    }, autoCfg, { userLevel: 58 });
+
+    await run.automation.runRestaurantAutomation(autoCfg);
+
+    // 仅 9302（鲁菜 Lv.7 == 门槛 Lv.7）、9303（鲁菜 Lv.10 > 门槛 Lv.7）和 9304（机器人）加入白名单；
+    // 9301（鲁菜 Lv.5 < 7）、9306（川菜已全学完）、9307（未知菜系）、9305（黑名单）均不得加入。
+    assert.deepEqual(autoCfg.restaurant_friend_gids, ['9302', '9303', '9304']);
+    assert.deepEqual(run.automationUpdates, [['restaurant_friend_gids', ['9302', '9303', '9304']]]);
+    // 机器人 9304 只能以 host_type=1 参与偷师，绝不能以 host_type=0 进入巡查
+    assert.equal(enterCalls.some(c => c.gid === '9304' && c.hostType === 0), false);
+    assert.equal(enterCalls.some(c => c.gid === '9304' && c.hostType === 1), true);
+    assert.deepEqual(dispatched, [{ host_gid: '9304', dish_id: lv7Dish.id, host_type: 1 }]);
+    assert.deepEqual(run.errors, []);
+
+    // 关闭极速偷师时不会自动修改白名单
+    const normalAuto = {
+        ...ONLY_STUDY,
+        restaurant_auto_study_fast: false,
+        restaurant_friend_gids: [],
+        restaurant_study_limit: 50000,
+    };
+    const runNormal = mockRestaurantAutomation(t, {
+        exists: true,
+        info: { level: 10 },
+        friends,
+        recipes,
+        studyDispatches: [],
+        bag: { bagType: 3, allItems: [{ itemId: 1034, count: 50000, realCount: 50000 }] },
+    }, studyRpc(() => ({ candidates: [] })), normalAuto);
+    await runNormal.automation.runRestaurantAutomation(normalAuto);
+    assert.deepEqual(normalAuto.restaurant_friend_gids, []);
+    assert.deepEqual(runNormal.automationUpdates, []);
+});
+
+test('core/src/services/restaurant/auto-social.ts 极速偷师严格遵循 主菜 > 好友 > 机器人（各档按等级高到低），并跳过刚偷过/冷却中目标直到可偷再进', async (t) => {
+    const catalog = require('../dist/services/restaurant/catalog');
+    const allDishes = Object.entries(catalog.dishes || {}).map(([id, d]) => ({ id: Number(id), ...d }));
+    const mainLv15 = allDishes.find(d => d.type === 'main' && d.level === 15);
+    const mainLv25 = allDishes.find(d => d.type === 'main' && d.level === 25);
+    const mainHigher = allDishes.find(d => d.type === 'main' && d.level > 25 && d.level <= 35);
+    const sideLv34 = allDishes.find(d => d.type === 'side' && d.level === 34);
+    assert.ok(mainLv15 && mainLv25 && mainHigher && sideLv34);
+
+    // 1. 好友主菜（即使等级低于机器人主菜）必须压过机器人主菜和好友高等级配菜；同为好友主菜按等级高到低
+    const entered1 = [];
+    const dispatched1 = [];
+    const run1 = mockRestaurantAutomation(t, {
+        exists: true,
+        info: { level: 40 },
+        friends: [
+            { gid: '9401', name: '好友配菜34', level: 50, restaurantLevel: 36, cuisineId: 1 },
+            { gid: '9402', name: '好友主菜15', level: 50, restaurantLevel: 15, cuisineId: 2 },
+            { gid: '9403', name: '好友主菜25', level: 50, restaurantLevel: 25, cuisineId: 3 },
+            { gid: '9404', name: '机器人主菜高', level: 50, restaurantLevel: mainHigher.level, avatarUrl: 'gui/texture/common/img_botHead3/spriteFrame' },
+        ],
+        recipes: [],
+        studyDispatches: [],
+        bag: { bagType: 3, allItems: [{ itemId: 1034, count: 50000, realCount: 50000 }] },
+    }, async (method, input) => {
+        if (method === 'enterFriend') {
+            entered1.push({ gid: String(input.host_gid), hostType: Number(input.host_type || 0) });
+            return { global_scene_id: 3 };
+        }
+        if (method === 'leaveFriend') return {};
+        if (method === 'studyCandidates') {
+            const byGid = { '9401': sideLv34.id, '9402': mainLv15.id, '9403': mainLv25.id, '9404': mainHigher.id };
+            return {
+                candidates: [{
+                    dish_id: byGid[String(input.host_gid)],
+                    total_proficiency: 0,
+                    proficiency_cap: 5,
+                    preview: { plan_study_sec: 1200, expected_proficiency: 5, max_tuition: { id: 1034, count: 600 } },
+                }],
+            };
+        }
+        if (method === 'dispatchStudy') {
+            dispatched1.push(input);
+            return { dispatch_id: '940301', preview: { plan_study_sec: 1200, max_tuition: { id: 1034, count: 600 } } };
+        }
+        return {};
+    });
+    await run1.automation.runRestaurantAutomation({
+        ...ONLY_STUDY,
+        restaurant_auto_study_fast: true,
+        restaurant_friend_gids: ['9401', '9402', '9403', '9404'],
+        restaurant_study_limit: 50000,
+    });
+    assert.deepEqual(dispatched1, [{ host_gid: '9403', dish_id: mainLv25.id }], '应优先选好友最高等级主菜 9403(Lv.25)，而不是机器人或配菜');
+    assert.equal(entered1.some(e => e.gid === '9404'), false, '已拿到好友主菜后不必再进场扫描机器人');
+
+    // 2. 满位/刚偷过（1054106/1054108）进入冷却期后，下一轮先跳过看其他人，冷却到期后自动恢复偷师
+    const entered2 = [];
+    const dispatched2 = [];
+    let host9501Busy = true;
+    const auto2 = {
+        ...ONLY_STUDY,
+        restaurant_auto_study_fast: true,
+        restaurant_friend_gids: ['9501', '9502'],
+        restaurant_study_limit: 50000,
+    };
+    const run2 = mockRestaurantAutomation(t, {
+        exists: true,
+        info: { level: 40 },
+        friends: [
+            { gid: '9501', name: '满位好友', level: 50, restaurantLevel: mainHigher.level, cuisineId: 2 },
+            { gid: '9502', name: '可偷好友', level: 50, restaurantLevel: 25, cuisineId: 3 },
+        ],
+        recipes: [],
+        studyDispatches: [],
+        bag: { bagType: 3, allItems: [{ itemId: 1034, count: 50000, realCount: 50000 }] },
+    }, async (method, input) => {
+        if (method === 'enterFriend') {
+            entered2.push(String(input.host_gid));
+            return { global_scene_id: 3 };
+        }
+        if (method === 'leaveFriend') return {};
+        if (method === 'studyCandidates') {
+            if (String(input.host_gid) === '9501' && host9501Busy) {
+                throw Object.assign(new Error('GetStudyCandidates 错误: code=1054108 刚偷过'), { code: 1054108 });
+            }
+            const dishId = String(input.host_gid) === '9501' ? mainHigher.id : mainLv25.id;
+            return {
+                candidates: [{
+                    dish_id: dishId,
+                    total_proficiency: 0,
+                    proficiency_cap: 5,
+                    preview: { plan_study_sec: 1200, expected_proficiency: 5, max_tuition: { id: 1034, count: 600 } },
+                }],
+            };
+        }
+        if (method === 'dispatchStudy') {
+            dispatched2.push(input);
+            return { dispatch_id: '950201', preview: { plan_study_sec: 1200, max_tuition: { id: 1034, count: 600 } } };
+        }
+        return {};
+    }, auto2);
+    // 第 1 轮：9501 返回 1054108 进入冷却，顺延偷 9502 成功
+    await run2.automation.runRestaurantAutomation(auto2);
+    assert.deepEqual(dispatched2, [{ host_gid: '9502', dish_id: mainLv25.id }]);
+
+    // 第 2 轮（冷却期内）：9501 直接跳过不再进场撞墙，直接去偷 9502
+    entered2.length = 0;
+    dispatched2.length = 0;
+    await run2.automation.runRestaurantAutomation(auto2);
+    assert.equal(entered2.includes('9501'), false, '冷却期内应直接跳过 9501 不再进场');
+    assert.deepEqual(dispatched2, [{ host_gid: '9502', dish_id: mainLv25.id }]);
+
+    // 第 3 轮（冷却期过后）：9501 恢复可偷，按高等级优先重新进去偷 9501
+    host9501Busy = false;
+    const realDateNow = Date.now;
+    t.after(() => { Date.now = realDateNow; });
+    Date.now = () => realDateNow() + 3 * 60_000;
+    entered2.length = 0;
+    dispatched2.length = 0;
+    await run2.automation.runRestaurantAutomation(auto2);
+    assert.equal(entered2.includes('9501'), true, '冷却到期后应自动恢复进入 9501');
+    assert.deepEqual(dispatched2, [{ host_gid: '9501', dish_id: mainHigher.id }]);
 });
