@@ -420,6 +420,10 @@ test('core/src/services/restaurant/state.ts getState 透传交互 deadline 给 i
 /** 同时替换餐厅服务与网络层，记录自动化发出的 rpc 与操作。 */
 function mockRestaurantAutomation(t, snapshot, rpcImpl, autoCfg, options = {}) {
     mockRestaurantNetwork(t, options.gid || '1', options.userLevel || 0);
+    const savedRpcPace = process.env.RESTAURANT_VISIT_RPC_INTERVAL_MS;
+    const savedHostPace = process.env.RESTAURANT_VISIT_HOST_GAP_MS;
+    process.env.RESTAURANT_VISIT_RPC_INTERVAL_MS = '0';
+    process.env.RESTAURANT_VISIT_HOST_GAP_MS = '0';
     const ids = ['../dist/services/automation-lock', '../dist/services/restaurant', '../dist/services/restaurant/transport', '../dist/services/restaurant/auto-social', '../dist/services/restaurant/auto-staff', '../dist/services/restaurant/auto-dishes', '../dist/services/restaurant/auto-recipes', '../dist/services/restaurant/auto-budget', '../dist/services/restaurant-automation']
         .map(name => require.resolve(name));
     const storeId = require.resolve('../dist/models/store');
@@ -437,6 +441,10 @@ function mockRestaurantAutomation(t, snapshot, rpcImpl, autoCfg, options = {}) {
         if (meta?.result === 'skipped') skips.push(msg);
     });
     t.after(() => {
+        if (savedRpcPace === undefined) delete process.env.RESTAURANT_VISIT_RPC_INTERVAL_MS;
+        else process.env.RESTAURANT_VISIT_RPC_INTERVAL_MS = savedRpcPace;
+        if (savedHostPace === undefined) delete process.env.RESTAURANT_VISIT_HOST_GAP_MS;
+        else process.env.RESTAURANT_VISIT_HOST_GAP_MS = savedHostPace;
         utils.setLogHook(null);
         if (savedStore) require.cache[storeId] = savedStore;
         else delete require.cache[storeId];
@@ -2069,11 +2077,28 @@ test('core/src/services/restaurant/model.ts 补全已拥有皮肤目录、缺失
     assert.equal(breadSkin.furnitureIcon, '/restaurant-assets/furniture/180100010018.png');
     assert.equal(breadSkin.iconFallback, false);
 
-    // 地毯默认皮肤（无独立 PNG）仍安全回退基础地毯图
+    // 146 张官方皮肤 PNG 已全部补齐：地毯默认皮肤也直出官方高清图标，不再触发回退
     const carpetSkin = build.items.find(x => x.furnitureCfgId === 180800010001);
     assert.ok(carpetSkin, '地毯默认皮肤应出现在换肤列表');
-    assert.equal(carpetSkin.furnitureIcon, '/restaurant-assets/furniture/18080001.png');
-    assert.equal(carpetSkin.iconFallback, true);
+    assert.equal(carpetSkin.furnitureIcon, '/restaurant-assets/furniture/180800010001.png');
+    assert.equal(carpetSkin.iconFallback, false);
+
+    // 1.1 未换肤（skinId=0）的设施按 default_skins + level 自动解析 displaySkinId，且保持原始 skinId=0 不篡改
+    assert.equal(model.resolveDefaultSkinId(18010001, 1), 180100010001);
+    assert.equal(model.resolveDefaultSkinId(18010001, 3), 180100010003);
+    assert.equal(model.resolveDefaultSkinId(18010001, 5), 180100010005);
+    assert.equal(model.resolveDefaultSkinId(18020001, 2), 180200010002);
+    assert.equal(model.resolveDefaultSkinId(18020001, 5), 180200010005);
+    assert.equal(model.resolveDefaultSkinId(18030001, 4), 180300010001);
+    const defaultOwned = model.mapBuildInventory({
+        furnitures: [{ instance_id: 2, item_id: 18010001, level: 4, skin: { skin_id: 0 } }],
+        furniture_goods: [],
+        skin_ids: [],
+        skin_goods: [],
+    }).owned[0];
+    assert.equal(defaultOwned.skinId, 0, '原始 skinId=0 不可篡改');
+    assert.equal(defaultOwned.displaySkinId, 180100010004, 'Lv.4 桌椅默认展示皮肤应解析为 180100010004');
+    assert.equal(defaultOwned.icon, '/restaurant-assets/furniture/180100010004.png');
 
     // 2. 仓库常见餐厅道具均有图标
     for (const id of [1001, 1004, 1034, 1035, 1036, 1060, 1061, 1104, 6020, 6021, 6022, 6023, 80041, 80042, 80043, 390001, 390002, 390003, 390004, 390005, 390006]) {
@@ -2096,14 +2121,15 @@ test('core/src/services/restaurant/model.ts 补全已拥有皮肤目录、缺失
     assert.equal(maxed.info.levelProgress.maxLevel, true);
     assert.equal(maxed.info.levelProgress.percent, 100);
 
-    // 4. mapLayout 透传官方家具占格/朝向/可拖拽元数据与 covers.cellIds
+    // 4. mapLayout 透传官方家具占格/朝向/可拖拽元数据、displaySkinId 与 covers.cellIds
     const layout = model.mapLayout({
         layout_id: 1,
         furnitures: [
-            { instance_id: 10, item_id: 18010001, placement: { zone_id: 102, position_x: 8, position_y: 7, direction: 2 }, skin: { skin_id: 180100010018 } },
-            { instance_id: 11, item_id: 18060001, placement: { zone_id: 105, position_x: 8, position_y: 2, direction: 1 }, skin: { skin_id: 180600010011 } },
-            { instance_id: 12, item_id: 18080010, placement: { zone_id: 102, position_x: 10, position_y: 10, direction: 4 } },
-            { instance_id: 13, item_id: 18110001, placement: { zone_id: 105, position_x: 4, position_y: 2, direction: 3 } },
+            { instance_id: 10, item_id: 18010001, level: 3, placement: { zone_id: 102, position_x: 8, position_y: 7, direction: 2 }, skin: { skin_id: 180100010018 } },
+            { instance_id: 11, item_id: 18060001, level: 1, placement: { zone_id: 105, position_x: 8, position_y: 2, direction: 1 }, skin: { skin_id: 180600010011 } },
+            { instance_id: 12, item_id: 18080010, level: 1, placement: { zone_id: 102, position_x: 10, position_y: 10, direction: 4 } },
+            { instance_id: 13, item_id: 18110001, level: 1, placement: { zone_id: 105, position_x: 4, position_y: 2, direction: 3 } },
+            { instance_id: 14, item_id: 18020001, level: 5, placement: { zone_id: 101, position_x: 4, position_y: 6, direction: 1 }, skin: { skin_id: 0 } },
         ],
         covers: [
             { item_id: 180400010011, cell_ids: [30003, 140014] },
@@ -2113,11 +2139,13 @@ test('core/src/services/restaurant/model.ts 补全已拥有皮肤目录、缺失
     const door = layout.placements.find(p => p.instanceId === 11);
     const carpet = layout.placements.find(p => p.instanceId === 12);
     const sign = layout.placements.find(p => p.instanceId === 13);
+    const lv5Stove = layout.placements.find(p => p.instanceId === 14);
     assert.equal(chair.gridWidth, 1);
     assert.equal(chair.gridHeight, 2);
     assert.equal(chair.defaultDirection, 2);
     assert.equal(chair.directionMask, 15);
     assert.equal(chair.canDrag, true);
+    assert.equal(chair.displaySkinId, 180100010018);
     assert.equal(door.gridWidth, 2);
     assert.equal(door.gridHeight, 1);
     assert.equal(door.directionMask, 1);
@@ -2125,8 +2153,13 @@ test('core/src/services/restaurant/model.ts 补全已拥有皮肤目录、缺失
     assert.equal(carpet.gridWidth, 2);
     assert.equal(carpet.gridHeight, 1);
     assert.equal(carpet.defaultDirection, 4);
+    assert.equal(carpet.skinId, 0);
+    assert.equal(carpet.displaySkinId, 180800100001);
     assert.equal(sign.gridWidth, 2);
     assert.equal(sign.directionMask, 6);
+    assert.equal(lv5Stove.skinId, 0, '未换肤灶台保持 skinId=0');
+    assert.equal(lv5Stove.displaySkinId, 180200010005, 'Lv.5 灶台自动解析默认皮肤 180200010005');
+    assert.equal(lv5Stove.furnitureIcon, '/restaurant-assets/furniture/180200010005.png');
     assert.deepEqual(layout.covers[0].cellIds, [30003, 140014]);
 });
 
@@ -3530,6 +3563,83 @@ test('core/src/services/restaurant/friend-roster.ts 按 global_scene_id=3 同步
         { name: '小汤', restaurantLevel: 38, cuisineId: 2, hostType: 1, trashCount: 1, canStudy: true, canCleanTrash: false },
     );
     assert.equal(roster.getCachedRestaurantFriends().some(f => f.gid === '29309' && f.hostType === 1), true);
+});
+
+test('core/src/services/restaurant/friend-roster.ts QQ 场景不再调用 GetAll(global_scene_id=3) 避免 1000020', async (t) => {
+    const rosterId = require.resolve('../dist/services/restaurant/friend-roster');
+    const gidManagerId = require.resolve('../dist/services/friend/gid-manager');
+    const networkId = require.resolve('../dist/utils/network');
+    const configId = require.resolve('../dist/config/config');
+    const storeId = require.resolve('../dist/models/store');
+    const saved = new Map([rosterId, gidManagerId, networkId, configId, storeId].map(id => [id, require.cache[id]]));
+    t.after(() => {
+        for (const [id, entry] of saved.entries()) {
+            if (entry) require.cache[id] = entry;
+            else delete require.cache[id];
+        }
+    });
+    const fakeSocket = { id: 'scene3-ws-qq' };
+    const batchCalls = [];
+    let getAllCalls = 0;
+    require.cache[configId] = { id: configId, filename: configId, loaded: true, exports: { CONFIG: { platform: 'qq' } } };
+    require.cache[storeId] = {
+        id: storeId,
+        filename: storeId,
+        loaded: true,
+        exports: {
+            getKnownFriendGids: () => [1035529339, 29309],
+            getFriendsListCacheTtlSec: () => 300,
+        },
+    };
+    require.cache[networkId] = {
+        id: networkId,
+        filename: networkId,
+        loaded: true,
+        exports: {
+            getWs: () => fakeSocket,
+            getUserState: () => ({ gid: '100001', globalSceneId: 3 }),
+        },
+    };
+    require.cache[gidManagerId] = {
+        id: gidManagerId,
+        filename: gidManagerId,
+        loaded: true,
+        exports: {
+            QQ_FRIEND_LIST_BATCH_SIZE: 35,
+            extractReplyFriends: reply => reply?.game_friends || [],
+            fetchFriendsByGids: async (gids, sceneId) => {
+                batchCalls.push({ gids: [...gids], sceneId });
+                return gids.map(gid => gid === 29309
+                    ? {
+                        gid: 29309,
+                        name: '小汤',
+                        avatar_url: 'gui/texture/common/img_botHead2/spriteFrame',
+                        level: 38,
+                        host_type: 1,
+                        restaurant: { brief: { name: '小汤', level: 38, cuisine_id: 2 }, status: { trash_count: 1, can_study: true } },
+                    }
+                    : {
+                        gid,
+                        name: '阿伟',
+                        level: 41,
+                        restaurant: { brief: { name: '新和联社', level: 41, cuisine_id: 3 } },
+                    });
+            },
+            fetchAllFriendsForScene: async () => {
+                getAllCalls += 1;
+                throw new Error('QQ 餐厅场景不应调用 GetAll');
+            },
+        },
+    };
+    delete require.cache[rosterId];
+    const roster = require(rosterId);
+    roster.clearRestaurantFriendRosterCache();
+
+    const list = await roster.getRestaurantFriendRoster();
+    assert.equal(getAllCalls, 0, 'QQ 餐厅好友列表不能发出会返回 1000020 的 GetAll(scene=3)');
+    assert.deepEqual(batchCalls, [{ gids: [1035529339, 29309], sceneId: 3 }]);
+    assert.deepEqual(list.map(f => f.gid), ['1035529339', '29309']);
+    assert.equal(list.find(f => f.gid === '29309').hostType, 1);
 });
 
 test('core/src/services/restaurant/auto-social.ts 极速偷师遇满位后突破预筛继续向后扫描所有剩余好友（含配菜/旧缓存低等级）并支持跨轮不重复续扫', async (t) => {

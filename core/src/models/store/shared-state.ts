@@ -34,6 +34,7 @@ const { createConfigStorage } = require('./config-storage');
 const { storageError } = require('../../services/json-db');
 const { normalizeWxKickoutRelogin } = require('../../services/wx-login/reconnect-config');
 const { normalizeWxCodeRotate } = require('../../services/wx-login/code-rotate-config');
+const { DEFAULT_NOTIFICATION_TYPES, DEFAULT_NOTIFICATION_SETTINGS } = require('../../config/notification-types');
 const { PUSHOO_CHANNELS } = require('../../config/push-channels');
 
 const STORE_FILE: string = getDataFile('store.json');
@@ -48,14 +49,17 @@ let systemConfigMigrated: boolean = false;
 let accountFallbackConfig: AccountConfig;
 
 const DEFAULT_OFFLINE_REMINDER: OfflineReminder = {
-    channel: 'webhook',
+    notificationTypes: { ...DEFAULT_NOTIFICATION_TYPES },
+    notificationSettings: { ...DEFAULT_NOTIFICATION_SETTINGS },
     params: {},
+    channel: 'webhook',
+    pushFormat: 'text',
     reloginUrlMode: 'none',
     endpoint: '',
     token: '',
     secret: '',
-    title: '账号下线提醒',
-    msg: '账号下线',
+    title: '',
+    msg: '',
     offlineDeleteSec: 0,
     smtpHost: '',
     smtpPort: 465,

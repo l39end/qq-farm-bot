@@ -1,10 +1,12 @@
 import type { GlobalConfig, LoginSettings, OfflineReminder, SystemConfig, UIConfig } from '../../types/config';
+import type { NotificationTypes } from '../../config/notification-types';
 export {};
 
 const { DEFAULT_CLIENT_VERSION, DEFAULT_WX_CLIENT_VERSION, DEFAULT_TIME_ZONE, normalizeTimeZone, resolveClientVersionUpdatedAt } = require('../../config/config');
 const { normalizeWxKickoutRelogin } = require('../../services/wx-login/reconnect-config');
 const { normalizeWxCodeRotate } = require('../../services/wx-login/code-rotate-config');
-const { normalizePushParams } = require('../../config/push-channels');
+const { normalizeNotificationSettings, resolveNotificationTypes } = require('../../config/notification-types');
+const { normalizePushFormat, normalizePushParams } = require('../../config/push-channels');
 
 const sharedState = require('./shared-state');
 
@@ -20,6 +22,17 @@ const {
 
 function normalizeOfflineReminder(input: unknown): OfflineReminder {
     const src: Record<string, any> = (input && typeof input === 'object') ? input as Record<string, any> : {};
+    const notificationTypes: NotificationTypes = resolveNotificationTypes(
+        src.notificationTypes,
+        src.notificationTypes && typeof src.notificationTypes === 'object'
+            ? {}
+            : {
+                mysteryArrival: hasLegacyNotificationFlag('mystery_shop_arrival_notify'),
+                mysteryPurchase: hasLegacyNotificationFlag('mystery_shop_purchase_notify'),
+                rareShopPurchase: hasLegacyNotificationFlag('rare_shop_purchase_notify'),
+            },
+    );
+    const notificationSettings = normalizeNotificationSettings(src.notificationSettings);
     let offlineDeleteSec = Number.parseInt(src.offlineDeleteSec, 10);
     if (!Number.isFinite(offlineDeleteSec) || offlineDeleteSec < 0) {
         offlineDeleteSec = DEFAULT_OFFLINE_REMINDER.offlineDeleteSec;
@@ -37,6 +50,7 @@ function normalizeOfflineReminder(input: unknown): OfflineReminder {
     const channel = PUSHOO_CHANNELS.has(migratedChannel)
         ? migratedChannel
         : DEFAULT_OFFLINE_REMINDER.channel;
+    const pushFormat = normalizePushFormat(channel, src.pushFormat);
     const token = (src.token !== undefined && src.token !== null)
         ? String(src.token).trim()
         : DEFAULT_OFFLINE_REMINDER.token;
@@ -79,8 +93,11 @@ function normalizeOfflineReminder(input: unknown): OfflineReminder {
         : DEFAULT_OFFLINE_REMINDER.emailContent;
     const params = normalizePushParams(src.params);
     return {
-        channel,
+        notificationTypes,
+        notificationSettings,
         params,
+        channel,
+        pushFormat,
         endpoint,
         token,
         secret,
@@ -96,6 +113,12 @@ function normalizeOfflineReminder(input: unknown): OfflineReminder {
         recipientEmail,
         emailContent,
     };
+}
+
+function hasLegacyNotificationFlag(field: string): boolean {
+    const configs = Object.values(globalConfig.accountConfigs || {});
+    const fallback = globalConfig.defaultAccountConfig;
+    return [...configs, fallback].some((cfg: any) => cfg?.automation?.[field] === true);
 }
 
 function saveGlobalConfig(changes: Partial<GlobalConfig> = {}): void {
@@ -163,6 +186,12 @@ function setLoginSettings(cfg: Partial<LoginSettings> | undefined): LoginSetting
 function setOfflineReminder(cfg: Partial<OfflineReminder> | undefined): OfflineReminder {
     const current = normalizeOfflineReminder(globalConfig.offlineReminder);
     const merged: Record<string, any> = { ...current, ...(cfg || {}) };
+    if (cfg?.notificationTypes && typeof cfg.notificationTypes === 'object') {
+        merged.notificationTypes = { ...current.notificationTypes, ...cfg.notificationTypes };
+    }
+    if (cfg?.notificationSettings && typeof cfg.notificationSettings === 'object') {
+        merged.notificationSettings = { ...current.notificationSettings, ...cfg.notificationSettings };
+    }
     if (cfg?.params && typeof cfg.params === 'object') {
         merged.params = { ...current.params, ...cfg.params };
     }
@@ -261,6 +290,7 @@ module.exports = {
     setLoginSettings,
     getOfflineReminder,
     setOfflineReminder,
+    normalizeOfflineReminder,
     getSystemConfig,
     setSystemConfig,
 };

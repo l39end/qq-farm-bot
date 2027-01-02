@@ -1,3 +1,4 @@
+import type { TrustCheckView } from '@/utils/restaurant-trust-check'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import api from '@/api'
@@ -24,9 +25,52 @@ export interface RestaurantOfflineSettlement {
 
 export interface RestaurantState {
   exists?: boolean
+  recipesLoaded?: boolean
+  employLoaded?: boolean
   offlineSettlement?: Omit<RestaurantOfflineSettlement, 'settledAtMs'> | null
   lastOfflineSettlement?: RestaurantOfflineSettlement | null
   [key: string]: any
+}
+
+/**
+ * 窄视图（如 personal / friends）不会拉取全量菜谱或雇佣上限。
+ * 同一账号内切换视图时，保留已同步过的 recipes 与 employ.capacity/slots，避免概览 KPI 在刷新间隙闪现假数据。
+ */
+export function mergeRestaurantSnapshot(prev: RestaurantState | null, next: RestaurantState, view: RestaurantSection): RestaurantState {
+  if (!prev || !next || next.exists === false || prev.exists === false)
+    return next
+
+  const merged: RestaurantState = { ...next }
+
+  const nextHasRecipes = next.recipesLoaded === true
+    || (next.recipesLoaded !== false && (view === 'overview' || view === 'recipes' || (Array.isArray(next.recipes) && next.recipes.length > 0)))
+  const prevHasRecipes = prev.recipesLoaded === true || (Array.isArray(prev.recipes) && prev.recipes.length > 0)
+  if (!nextHasRecipes && prevHasRecipes) {
+    merged.recipes = prev.recipes
+    merged.recipesLoaded = true
+  }
+
+  const nextCapacity = Number(next.employ?.capacity || 0)
+  const prevCapacity = Number(prev.employ?.capacity || 0)
+  const nextHasEmploy = next.employLoaded === true
+    || (next.employLoaded !== false && (view === 'overview' || view === 'work' || view === 'friends' || nextCapacity > 0))
+  const prevHasEmploy = prev.employLoaded === true || prevCapacity > 0
+  if (!nextHasEmploy && prevHasEmploy && prev.employ) {
+    merged.employ = {
+      ...prev.employ,
+      ...(next.employ || {}),
+      capacity: prev.employ.capacity,
+      slots: Array.isArray(prev.employ.slots) && prev.employ.slots.length > 0 ? prev.employ.slots : (next.employ?.slots || []),
+    }
+    merged.employLoaded = true
+  }
+
+  if (!next.staffAutoStatus && prev.staffAutoStatus)
+    merged.staffAutoStatus = prev.staffAutoStatus
+  if (!Array.isArray(next.staffCountdownWatches) && Array.isArray(prev.staffCountdownWatches))
+    merged.staffCountdownWatches = prev.staffCountdownWatches
+
+  return merged
 }
 
 export interface RestaurantOperationResult {
@@ -40,9 +84,10 @@ export interface RestaurantOperationResult {
   rewards?: Array<{ itemId: number, name: string, amount: number, amountText?: string, icon?: string }>
   visit?: any
   layoutPreview?: any
+  autoDecorPlan?: any
   previewResign?: any
   previewDismissStaff?: any
-  trustCheck?: any
+  trustCheck?: TrustCheckView | null
 }
 
 export const useRestaurantStore = defineStore('restaurant', () => {
@@ -53,12 +98,19 @@ export const useRestaurantStore = defineStore('restaurant', () => {
   const error = ref('')
   const notice = ref('')
   const receivedAt = ref(0)
+  const serverOffsetMs = ref(0)
   const visit = ref<any>(null)
   const layoutPreview = ref<any>(null)
   let owner = ''
   let generation = 0
   let lastView: RestaurantSection = 'overview'
   let loadedView: RestaurantSection | '' = ''
+
+  function syncServerClock(snapshot: RestaurantState | null | undefined) {
+    const srv = Number(snapshot?.serverNowMs || 0)
+    if (Number.isFinite(srv) && srv > 0)
+      serverOffsetMs.value = srv - Date.now()
+  }
 
   function ownsRequest(id: string, version: number) {
     return id === owner && version === generation
@@ -75,6 +127,7 @@ export const useRestaurantStore = defineStore('restaurant', () => {
     loadedView = ''
     state.value = null
     receivedAt.value = 0
+    serverOffsetMs.value = 0
     loading.value = false
     busy.value = false
     error.value = ''
@@ -108,7 +161,8 @@ export const useRestaurantStore = defineStore('restaurant', () => {
       if (!response.data?.ok || !response.data.data)
         throw new Error(response.data?.error || '餐厅数据读取失败')
       if (current(accountId, version)) {
-        state.value = response.data.data
+        syncServerClock(response.data.data)
+        state.value = mergeRestaurantSnapshot(state.value, response.data.data, view)
         receivedAt.value = Date.now()
         loadedView = view
         if (!silent) {
@@ -150,8 +204,10 @@ export const useRestaurantStore = defineStore('restaurant', () => {
       if (!current(accountId, version))
         return null
       const result: RestaurantOperationResult = response.data.data
-      if (result.snapshot)
-        state.value = result.snapshot
+      if (result.snapshot) {
+        syncServerClock(result.snapshot)
+        state.value = mergeRestaurantSnapshot(state.value, result.snapshot, lastView)
+      }
       if (result.visit)
         visit.value = result.visit
       if (result.layoutPreview)
@@ -285,8 +341,8 @@ export const useRestaurantStore = defineStore('restaurant', () => {
       return false
     if (Date.now() - receivedAt.value >= ttlMs)
       return false
-    return loadedView === view || view === 'overview'
+    return loadedView === view
   }
 
-  return { state, loading, busy, error, notice, receivedAt, visit, layoutPreview, load, reload, operate, reset, clearVisit, clearLayoutPreview, hasFreshState }
+  return { state, loading, busy, error, notice, receivedAt, serverOffsetMs, visit, layoutPreview, load, reload, operate, reset, clearVisit, clearLayoutPreview, hasFreshState }
 })

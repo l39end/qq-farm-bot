@@ -473,14 +473,22 @@ test('并发换码只执行一次；服务端返回旧 Code 时绝不重放', as
     assert.equal(replay.logs.some(entry => entry.action === 'auto_relogin_failed'), true);
 });
 
-test('被踢、WS 400 与普通断线都会排程；非微信、无凭据、开关关闭不排程', t => {
+test('被踢、WS 400 与心跳超时触发；普通 ws_close、非微信、无凭据和开关关闭都不排程', async t => {
     const h = createHarness();
     t.after(h.cleanup);
-    // 心跳超时/普通断线也要自动连回，避免服务端维护后一直停在 disconnect_stop。
+    assert.equal(h.service.onTerminalEvent('1', 'disconnect', { source: 'ws_close' }), false);
+    assert.equal(h.service.onTerminalEvent('1', 'disconnect', { source: 'login_timeout' }), false);
     assert.equal(h.service.onTerminalEvent('1', 'disconnect', { source: 'heartbeat_timeout' }), true);
-    assert.equal(h.scheduler.has('relogin_1'), true);
     assert.equal(h.scheduler.getDelay('relogin_1'), 5 * MINUTE);
-    h.service.onManualStop('1');
+    assert.equal(
+        h.logs.some(entry => entry.action === 'kickout_relogin_scheduled' && entry.msg.includes('心跳超时断线')),
+        true,
+    );
+    await h.scheduler.run('relogin_1');
+    assert.equal(h.issued.length, 1);
+    assert.equal(h.accounts[0].code, 'new-code-1');
+    assert.equal(h.started.length, 1);
+    assert.equal(h.started[0].code, 'new-code-1');
 
     assert.equal(h.service.onTerminalEvent('1', 'ws_400', { code: 400 }), true);
     h.service.onManualStop('1');
@@ -492,15 +500,17 @@ test('被踢、WS 400 与普通断线都会排程；非微信、无凭据、开�
 
     h.accounts[0].platform = 'qq';
     assert.equal(h.service.onTerminalEvent('1', 'kickout', {}), false);
+    assert.equal(h.service.onTerminalEvent('1', 'disconnect', { source: 'heartbeat_timeout' }), false);
     h.accounts[0].platform = 'wx';
 
     h.settings.wxKickoutRelogin.enabled = false;
     assert.equal(h.service.onTerminalEvent('1', 'kickout', {}), false);
-    assert.equal(h.service.onTerminalEvent('1', 'disconnect', {}), false);
+    assert.equal(h.service.onTerminalEvent('1', 'disconnect', { source: 'heartbeat_timeout' }), false);
     h.settings.wxKickoutRelogin.enabled = true;
 
     h.credentialStore.delete('1');
     assert.equal(h.service.onTerminalEvent('1', 'kickout', {}), false);
+    assert.equal(h.service.onTerminalEvent('1', 'disconnect', { source: 'heartbeat_timeout' }), false);
     assert.equal(h.scheduler.has('relogin_1'), false);
 });
 
@@ -607,4 +617,32 @@ test('Worker 未真正停机时跳过恢复，不消耗预算反复重排', asyn
     assert.equal(h.scheduler.has('relogin_1'), false);
     assert.equal(h.service.getStatus('1').attempts, 0);
     assert.equal(h.logs.some(entry => entry.action === 'auto_relogin_skipped'), true);
+});
+
+test('canAutoRelogin 准确区分微信长凭据、QQ、阻断、关闭与预算耗尽', async t => {
+    const h = createHarness({ settings: { dailyLimit: 1 } });
+    t.after(h.cleanup);
+    assert.equal(h.service.canAutoRelogin('1'), true);
+
+    h.accounts[0].platform = 'qq';
+    assert.equal(h.service.canAutoRelogin('1'), false);
+    h.accounts[0].platform = 'wx';
+    assert.equal(h.service.canAutoRelogin('1'), true);
+
+    h.settings.wxKickoutRelogin.enabled = false;
+    assert.equal(h.service.canAutoRelogin('1'), false);
+    h.settings.wxKickoutRelogin.enabled = true;
+
+    h.credentialStore.markBlocked('1');
+    assert.equal(h.service.canAutoRelogin('1'), false);
+    h.credentialStore.clearBlocked('1');
+    assert.equal(h.service.canAutoRelogin('1'), true);
+
+    // 消耗完今日预算后不再具备当日自动连回能力
+    assert.equal(h.service.onTerminalEvent('1', 'kickout', {}), true);
+    await h.scheduler.run('relogin_1');
+    assert.equal(h.service.canAutoRelogin('1'), false);
+
+    h.credentialStore.delete('1');
+    assert.equal(h.service.canAutoRelogin('1'), false);
 });

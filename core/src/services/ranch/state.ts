@@ -135,6 +135,8 @@ async function loadBag(): Promise<any> {
 let latestRawSnapshot: { raw: any; at: number } | null = null;
 // 牧场生涯统计来自独立的 CareerInfoGet，单独缓存，自动化忙时「我的牧场」也能直接返回最近一次快照。
 let latestCareerSnapshot: { career: any; at: number } | null = null;
+// 闪耀动物放置列表来自 GetRanchDecorPanel，单独缓存供写回包与自动化忙时复用。
+let latestDecorPlaced: { placed: any[] | null; at: number } | null = null;
 
 async function loadRaw(cells?: any): Promise<any> {
     const raw = { cells: cells || await rpc('cells'), bag: await loadBag() };
@@ -159,6 +161,11 @@ function facilityAwaitingActivation(raw: any, instanceId: string): any {
 
 function snapshot(raw: any): any {
     const info = levelInfo(Number(balance(raw.bag, 1102).total));
+    const scene = raw?.cells ? require('./scene').buildRanchSceneDto(raw.cells, {
+        animalMap, mutationMap, facilityMap, animalDto, level: info.level, canActivateFacility,
+        shineWalkers: latestDecorPlaced ? latestDecorPlaced.placed : null,
+        shineWalkerSource: 'panel',
+    }) : undefined;
     return {
         unlocked: true, sceneId: 2, serverTime: getServerTimeSec() * 1000, ...info,
         currencies: [1007, 1002, 1005, 1008, 7002].map(id => ({ ...itemDto({ id, count: balance(raw.bag, id).total }), locked: balance(raw.bag, id).locked })),
@@ -167,6 +174,7 @@ function snapshot(raw: any): any {
         // 沙漏（1006）用于加速建筑升级，顶部资源条要显示剩余秒数。
         hourglassSeconds: balance(raw.bag, 1006).total,
         facilities: raw.cells.facilities.filter((facility: any) => [6, 7, 8, 10].includes(facility.module_type)).map((facility: any) => facilityDto(facility, info.level)),
+        ...(scene !== undefined ? { scene } : {}),
     };
 }
 
@@ -180,9 +188,11 @@ function canLockRanchItem(item: any): boolean {
 }
 
 function inventory(raw: any): any[] {
+    const { mapRanchShineMutation } = require('./decor');
     return raw.bag.physical_items.map((item: any) => {
         const metadata = itemMap.get(Number(item.id));
         const animal = cubMap.get(Number(item.id));
+        const ranchProduct = item.item_detail?.ranch_product || null;
         return {
             ...itemDto(item), uid: quantity(item.uid), locked: item.is_locked, lockable: canLockRanchItem(item), tabId: Number(item.tab_id) || Number(metadata?.show_tab_ids) || 0,
             type: metadata?.type || 0, sellPrices: item.show?.sells?.map(itemDto) || [],
@@ -193,10 +203,12 @@ function inventory(raw: any): any[] {
             can: canMap.get(Number(item.id)) || null, animalId: animal?.id || null, giantCub: !!animal?.giantCubItemId,
             shineCub: !!animal?.shineCubItemId,
             husbandryType: animal?.husbandry_type ?? null,
-            product: item.item_detail?.ranch_product ? {
-                weightX10: item.item_detail.ranch_product.weight_x10, tier: item.item_detail.ranch_product.tier,
-                priceRate: quantity(item.item_detail.ranch_product.price_rate),
+            product: ranchProduct ? {
+                weightX10: ranchProduct.weight_x10, tier: ranchProduct.tier,
+                priceRate: quantity(ranchProduct.price_rate),
             } : null,
+            // 牧场产物上的闪耀变异记录色系/成色/档位，锁定物品也要展示。
+            shine: mapRanchShineMutation(ranchProduct),
         };
     });
 }
@@ -362,6 +374,14 @@ async function getState(view = 'animals', shopId?: number, hostGid?: string): Pr
         if (view === 'animals') {
             state.career = await ranchCareer(getUserState().gid);
             if (state.career) latestCareerSnapshot = { career: state.career, at: Date.now() };
+            try {
+                const panel = await require('./decor').getRanchDecorPanel(raw);
+                const placed = Array.isArray(panel?.placed) ? panel.placed : [];
+                latestDecorPlaced = { placed, at: Date.now() };
+                if (state.scene) state.scene.shineWalkers = require('./scene').normalizeShineWalkers(placed, 'panel');
+            } catch {
+                // 装饰读取失败不阻塞主快照，沿用最近缓存或 null
+            }
         }
         if (view === 'shop') state.shop = await catalog(raw, Number(shopId ?? 5));
         if (view === 'market') state.market = await market(raw);
@@ -382,7 +402,12 @@ async function getState(view = 'animals', shopId?: number, hostGid?: string): Pr
                 nowMs: Date.now(), catalogIds: lab.labCatalogIds(),
             });
         }
-        if (view === 'decor') state.decor = await require('./decor').getRanchDecorPanel(raw);
+        if (view === 'decor') {
+            state.decor = await require('./decor').getRanchDecorPanel(raw);
+            const placed = Array.isArray(state.decor?.placed) ? state.decor.placed : [];
+            latestDecorPlaced = { placed, at: Date.now() };
+            if (state.scene) state.scene.shineWalkers = require('./scene').normalizeShineWalkers(placed, 'panel');
+        }
         if (view === 'activities') {
             state.dailyShare = require('./daily-share').getState();
             const reply = await rpc('activities', { game_scene_id: 2 });
